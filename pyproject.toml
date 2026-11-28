@@ -3,9 +3,9 @@ requires = ["setuptools>=75", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agentcircuit"
+name = "failsafe"
 version = "0.1.0"
-description = "Governed release management and experimentation for AI agents"
+description = "Safety evaluation and governed experimentation for AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -14,12 +14,16 @@ dependencies = [
   "flagsmith>=6.3.0",
   "httpx>=0.27",
   "openai>=1.55",
+  "pandas>=2.0",
   "pydantic>=2.9",
+  "python-dotenv>=1.0",
+  "requests>=2.32",
   "PyYAML>=6.0",
-  "streamlit>=1.40",
+  "streamlit>=1.55,<2",
 ]
 
 [project.optional-dependencies]
+browser = ["playwright>=1.49"]
 dev = [
   "pytest>=8.3",
   "pytest-asyncio>=0.24",
