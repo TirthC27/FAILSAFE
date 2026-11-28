@@ -1,0 +1,120 @@
+"""Environment-only configuration with explicit validation boundaries."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class ConfigurationError(ValueError):
+    """Raised when a command requires configuration that is not present."""
+
+
+def _int(name: str, default: int) -> int:
+    raw = os.getenv(name, str(default))
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _float(name: str, default: float) -> float:
+    raw = os.getenv(name, str(default))
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be a number, got {raw!r}") from exc
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, str(default)).strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(f"{name} must be true or false, got {raw!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Runtime configuration. Secrets are never rendered by this object."""
+
+    database_path: Path
+    random_seed: int
+    flagsmith_environment_key: str | None
+    flagsmith_admin_token: str | None
+    flagsmith_api_url: str
+    flagsmith_admin_api_url: str
+    flagsmith_experiment_url: str | None
+    llm_base_url: str
+    llm_api_key: str | None
+    llm_model: str | None
+    llm_max_concurrency: int
+    price_in_per_1k_inr: float
+    price_out_per_1k_inr: float
+    cache_dir: Path
+    supervisor_read_only: bool
+    approval_actor_token: str | None
+
+    @classmethod
+    def from_env(cls) -> Settings:
+        """Load settings without requiring external-service credentials."""
+
+        return cls(
+            database_path=Path(os.getenv("AGENTCIRCUIT_DB", "agentcircuit.db")),
+            random_seed=_int("AGENTCIRCUIT_SEED", 2026),
+            flagsmith_environment_key=os.getenv("FLAGSMITH_ENVIRONMENT_KEY") or None,
+            flagsmith_admin_token=os.getenv("FLAGSMITH_ADMIN_TOKEN") or None,
+            flagsmith_api_url=os.getenv(
+                "FLAGSMITH_API_URL", "https://edge.api.flagsmith.com/api/v1/"
+            ),
+            flagsmith_admin_api_url=os.getenv(
+                "FLAGSMITH_ADMIN_API_URL", "https://api.flagsmith.com/api/v1/"
+            ),
+            flagsmith_experiment_url=os.getenv("FLAGSMITH_EXPERIMENT_URL") or None,
+            llm_base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"),
+            llm_api_key=os.getenv("LLM_API_KEY") or None,
+            llm_model=os.getenv("LLM_MODEL") or None,
+            llm_max_concurrency=_int("LLM_MAX_CONCURRENCY", 4),
+            price_in_per_1k_inr=_float("PRICE_IN_PER_1K_INR", 0.0),
+            price_out_per_1k_inr=_float("PRICE_OUT_PER_1K_INR", 0.0),
+            cache_dir=Path(os.getenv("AGENTCIRCUIT_CACHE_DIR", ".cache/llm")),
+            supervisor_read_only=_bool("SUPERVISOR_READ_ONLY", True),
+            approval_actor_token=os.getenv("APPROVAL_ACTOR_TOKEN") or None,
+        )
+
+    def require_flagsmith(self) -> str:
+        if not self.flagsmith_environment_key:
+            raise ConfigurationError(
+                "FLAGSMITH_ENVIRONMENT_KEY is required for live Flagsmith operations"
+            )
+        return self.flagsmith_environment_key
+
+    def require_flagsmith_admin(self) -> str:
+        if not self.flagsmith_admin_token:
+            raise ConfigurationError(
+                "FLAGSMITH_ADMIN_TOKEN is required only by the approved change executor"
+            )
+        return self.flagsmith_admin_token
+
+    def require_llm(self) -> tuple[str, str]:
+        missing = [
+            name
+            for name, value in (("LLM_API_KEY", self.llm_api_key), ("LLM_MODEL", self.llm_model))
+            if not value
+        ]
+        if missing:
+            raise ConfigurationError(
+                f"{', '.join(missing)} required for live LLM operations; offline FakeLLM needs none"
+            )
+        return self.llm_api_key or "", self.llm_model or ""
+
+    def notional_cost(self, input_tokens: int, output_tokens: int) -> float:
+        """Return notional cost at configured rates in INR."""
+
+        return round(
+            input_tokens / 1000 * self.price_in_per_1k_inr
+            + output_tokens / 1000 * self.price_out_per_1k_inr,
+            6,
+        )

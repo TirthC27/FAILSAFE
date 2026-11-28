@@ -1,0 +1,17 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite3
+.cache/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+.streamlit/secrets.toml
+.codex/backups/
+*.bak-*
+
