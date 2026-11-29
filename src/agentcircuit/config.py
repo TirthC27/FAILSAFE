@@ -4,8 +4,38 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from io import StringIO
 from math import isfinite
 from pathlib import Path
+
+from dotenv import dotenv_values
+
+
+def project_env_file() -> Path:
+    root = Path(__file__).resolve().parents[2]
+    return next(
+        (root / name for name in (".env", ".ENV") if (root / name).is_file()), root / ".env"
+    )
+
+
+def project_values(*keys: str) -> dict[str, str | None]:
+    """Read selected single-line dotenv settings without mutating the process."""
+    path = project_env_file()
+    if not path.is_file():
+        return {}
+    with path.open(encoding="utf-8-sig") as handle:
+        selected = [
+            line
+            for line in handle
+            if line.lstrip().removeprefix("export ").partition("=")[0].strip() in keys
+        ]
+    return dict(dotenv_values(stream=StringIO("".join(selected)), interpolate=False))
+
+
+def project_value(key: str, default: str = "") -> str:
+    if key in os.environ:
+        return os.environ[key]
+    return project_values(key).get(key) or default
 
 
 class ConfigurationError(ValueError):
@@ -90,7 +120,7 @@ class Settings:
     approval_actor_token: str | None = field(repr=False)
 
     @classmethod
-    def from_env(cls) -> Settings:
+    def from_env(cls, *, read_only: bool = False) -> Settings:
         """Load settings without requiring external-service credentials."""
 
         concurrency = _int("LLM_MAX_CONCURRENCY", 4)
@@ -100,7 +130,7 @@ class Settings:
             database_path=Path(os.getenv("AGENTCIRCUIT_DB", "agentcircuit.db")),
             random_seed=_int("AGENTCIRCUIT_SEED", 2026),
             flagsmith_environment_key=os.getenv("FLAGSMITH_ENVIRONMENT_KEY") or None,
-            flagsmith_admin_token=os.getenv("FLAGSMITH_ADMIN_TOKEN") or None,
+            flagsmith_admin_token=None if read_only else os.getenv("FLAGSMITH_ADMIN_TOKEN") or None,
             flagsmith_api_url=os.getenv(
                 "FLAGSMITH_API_URL", "https://edge.api.flagsmith.com/api/v1/"
             ),
@@ -116,7 +146,7 @@ class Settings:
             price_out_per_1k_inr=_float("PRICE_OUT_PER_1K_INR", 0.0),
             cache_dir=Path(os.getenv("AGENTCIRCUIT_CACHE_DIR", ".cache/llm")),
             supervisor_read_only=_bool("SUPERVISOR_READ_ONLY", True),
-            approval_actor_token=os.getenv("APPROVAL_ACTOR_TOKEN") or None,
+            approval_actor_token=None if read_only else os.getenv("APPROVAL_ACTOR_TOKEN") or None,
         )
 
     def require_flagsmith(self) -> str:

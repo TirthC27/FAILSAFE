@@ -240,3 +240,32 @@ CREATE INDEX IF NOT EXISTS idx_approvals_order ON approvals(order_id);
 CREATE INDEX IF NOT EXISTS idx_trace_steps_trace ON trace_steps(trace_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_results_run_variant ON run_results(run_id, variant);
 CREATE INDEX IF NOT EXISTS idx_audit_trace ON gateway_audit(trace_id);
+
+CREATE TABLE IF NOT EXISTS synthetic_financial_entries (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    ledger_amount_minor INTEGER,
+    settlement_amount_minor INTEGER,
+    currency TEXT,
+    fault TEXT CHECK (fault IN ('persistent', 'corrupted')),
+    reconciled INTEGER NOT NULL DEFAULT 0 CHECK (reconciled IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS canary_assignments (
+    run_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    assignment_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, ordinal),
+    FOREIGN KEY (run_id, ordinal) REFERENCES sprint2_cases(run_id, ordinal)
+);
+
+CREATE TABLE IF NOT EXISTS benchmark_usage (
+    trace_id TEXT PRIMARY KEY REFERENCES traces(id),
+    requests INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS run_pause_requests (
+    run_id TEXT PRIMARY KEY REFERENCES sprint2_runs(run_id)
+);

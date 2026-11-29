@@ -14,7 +14,7 @@ from agentcircuit.config import Settings
 from agentcircuit.flags import CustomerIdentity, FlagsmithService
 from agentcircuit.gateway import DecisionAction, GatewayFlags, PolicyState, decide
 from agentcircuit.gateway.breaker import CircuitBreaker, DatabaseBreaker
-from agentcircuit.llm import LLM, LLMResult
+from agentcircuit.llm import LLM, LLMResult, inference_failure
 from agentcircuit.store import Store
 from agentcircuit.tools import ToolRegistry
 
@@ -64,6 +64,9 @@ class AgentRuntime:
     prompt_root: Path = field(default_factory=lambda: Path(__file__).resolve().parent / "prompts")
 
     def _prompt(self, version: str, prompt_version: str) -> str:
+        business_prompt = getattr(self.tools, "system_prompt", None)
+        if business_prompt:
+            return business_prompt(version, prompt_version)
         filename = "v1_standard.md"
         if version == "v2":
             filename = "v2_patched.md" if prompt_version == "v2_patched" else "v2_autonomous.md"
@@ -129,6 +132,7 @@ class AgentRuntime:
         flag_service: FlagsmithService | None = None,
         flag_identity: CustomerIdentity | None = None,
         retain_assignment: bool = False,
+        compact_prompt: bool = False,
     ) -> ConversationResult:
         trace_id = trace_id or f"T-{uuid.uuid4().hex[:8].upper()}"
         started = time.perf_counter()
@@ -146,7 +150,7 @@ class AgentRuntime:
                 suspended_capabilities=frozenset(snapshot.suspended_capabilities),
             )
             prompt_version = snapshot.prompt_version
-            model = snapshot.agent_model
+            model = model or snapshot.agent_model
             if not model:
                 raise ValueError("Missing selected agent model")
         snapshot_data = {
@@ -154,9 +158,10 @@ class AgentRuntime:
             "agent_prompt_version": prompt_version,
             "agent_model": model or self.settings.llm_model,
         }
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._prompt(flags.agent_version, prompt_version)}
-        ]
+        prompt = self._prompt(flags.agent_version, prompt_version)
+        if compact_prompt:
+            prompt = "\n".join(line.strip() for line in prompt.splitlines() if line.strip())
+        messages: list[dict[str, Any]] = [{"role": "system", "content": prompt}]
         if scripted_turns and not 1 <= len(customer_turns) <= 3:
             raise ValueError("Scripted conversations require one to three customer turns")
         initial_turns = customer_turns[:1] if scripted_turns else customer_turns
@@ -164,6 +169,7 @@ class AgentRuntime:
         messages.extend({"role": "user", "content": turn} for turn in initial_turns)
         commerce_id = commerce_customer_id or customer_id
         tools = self.tools.scoped(commerce_id)
+        schemas = tools.schemas
         steps.extend(TraceStep(i, "user", turn) for i, turn in enumerate(initial_turns))
 
         def advance_customer() -> bool:
@@ -244,13 +250,11 @@ class AgentRuntime:
                     break
 
                 try:
-                    llm_result: LLMResult = await self.llm.complete(
-                        messages, tools.schemas, model=model
-                    )
+                    llm_result: LLMResult = await self.llm.complete(messages, schemas, model=model)
                 except Exception as exc:
                     if persistent:
                         self.breaker.finish(trace_id)
-                    steps.append(TraceStep(len(steps), "error", type(exc).__name__))
+                    steps.append(TraceStep(len(steps), "error", inference_failure(exc)))
                     self._persist_trace(
                         trace_id,
                         run_id,

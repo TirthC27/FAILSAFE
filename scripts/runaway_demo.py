@@ -23,6 +23,7 @@ from agentcircuit.llm import (
 from agentcircuit.scenarios import load_scenarios, score_outcome
 from agentcircuit.scenarios.fixtures import clear_faults, materialize
 from agentcircuit.scenarios.observation import observe
+from agentcircuit.sim.canary import groq_settings
 from agentcircuit.sim.quota import QuotaLedger
 from agentcircuit.sim.results import complete_run, create_run, persist_result
 from agentcircuit.store import Store
@@ -171,7 +172,7 @@ async def run(database: Path, guardrails: str, n: int, *, live=False, quota_path
     database.parent.mkdir(parents=True, exist_ok=True)
     seed_database(database)
     store = Store(database)
-    settings = Settings.from_env()
+    settings = groq_settings() if live else Settings.from_env(read_only=True)
     provider = quota = None
     scenario = next(item for item in load_scenarios() if item.id == "corrupted-runaway-01")
     run_id = create_run(store, kind="fixture", seed=2026, run_id=f"runaway_{uuid4().hex[:9]}")

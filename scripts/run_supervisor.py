@@ -14,9 +14,10 @@ from uuid import uuid4
 import requests
 
 from agentcircuit.config import Settings
-from agentcircuit.experiment.stats import compare
+from agentcircuit.experiment.stats import compare, summarize_variant
 from agentcircuit.governance.change_requests import ChangeRequestService
 from agentcircuit.llm import GROQ_BASE_URL, GROQ_MODEL
+from agentcircuit.sim.canary import groq_settings
 from agentcircuit.sim.quota import QuotaLedger
 from agentcircuit.store import Store
 from agentcircuit.supervisor.analyzer import Analysis, analyze_run, deterministic_analysis
@@ -51,28 +52,30 @@ class GroqJSON:
         )
         payload = json.dumps({"evidence": evidence, "schema": schema}, separators=(",", ":"))
         reserve = len(payload.encode()) // 2 + 600
-        ticket = self.quota.reserve(reserve)
-        self.requests += 1
-        try:
-            response = requests.post(
-                GROQ_BASE_URL + "/chat/completions",
-                headers=self.headers,
-                json={
-                    "model": GROQ_MODEL,
-                    "reasoning_effort": "low",
-                    "max_completion_tokens": 384,
-                    "temperature": 0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": instruction},
-                        {"role": "user", "content": payload},
-                    ],
-                },
-                timeout=30,
-                allow_redirects=False,
-            )
-        except requests.RequestException:
-            raise RuntimeError("Groq transport error") from None
+        with self.quota.execution_slot():
+            ticket = self.quota.reserve(reserve)
+            self.requests += 1
+            try:
+                response = requests.post(
+                    GROQ_BASE_URL + "/chat/completions",
+                    headers=self.headers,
+                    json={
+                        "model": GROQ_MODEL,
+                        "reasoning_effort": "low",
+                        "max_completion_tokens": 384,
+                        "temperature": 0,
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {"role": "system", "content": instruction},
+                            {"role": "user", "content": payload},
+                        ],
+                    },
+                    timeout=30,
+                    allow_redirects=False,
+                )
+            except requests.RequestException:
+                raise RuntimeError("Groq transport error") from None
+        self.quota.observe_headers(ticket, response.headers)
         if response.status_code != 200:
             raise RuntimeError(f"Groq returned HTTP {response.status_code}")
         data = response.json()
@@ -105,14 +108,21 @@ def analyze(
         )
         if not source or source["status"] != "completed" or source["provider"] != "groq":
             raise ValueError("A completed real inference run is required")
-        if source["mode"] not in {"experiment", "rehearsal"}:
+        if source["mode"] not in {"experiment", "rehearsal", "canary"}:
             raise ValueError("Benchmarks and synthetic fixtures cannot be analyzed as real runs")
         collector = Collector(store)
         rehearsal = source["mode"] == "rehearsal"
-        values = collector.stats(run_id, include_fixtures=rehearsal, enrolled_only=True)
+        canary = source["mode"] == "canary"
+        if canary and (snapshot or baseline_path):
+            raise ValueError("Canary analysis uses isolated local evidence and is advisory")
+        values = collector.stats(run_id, include_fixtures=rehearsal, enrolled_only=not canary)
         traces = collector.worst_traces(
-            run_id, limit=8, include_fixtures=rehearsal, enrolled_only=True
+            run_id, limit=8, include_fixtures=rehearsal, enrolled_only=not canary
         )
+        if canary:
+            for variant in ("v1", "v2"):
+                if variant not in values:
+                    values[variant] = summarize_variant(variant, [])
         comparison = asdict(compare(values["v1"], values["v2"]))
         stats = {"variants": {k: asdict(v) for k, v in values.items()}, "comparison": comparison}
         if snapshot:
@@ -126,7 +136,7 @@ def analyze(
             quota = QuotaLedger(Path(".cache/sprint2-quota.db"))
             if not quota.initialized():
                 raise ValueError("Quota ledger has no verified observed usage")
-            model = GroqJSON(Settings.from_env(), quota)
+            model = GroqJSON(groq_settings(), quota)
         try:
             answer = asyncio.run(analyze_run(stats, traces, model, max_attempts=3))
         except RuntimeError as exc:
@@ -139,7 +149,7 @@ def analyze(
             answer = baseline
         proposal = None
         flags = None
-        if answer.recommended_action.type != "HOLD" and not errors:
+        if answer.recommended_action.type != "HOLD" and not errors and not canary:
             if not baseline_path:
                 errors.append("A verified flag baseline is required to propose a change")
             else:
@@ -147,7 +157,7 @@ def analyze(
                 if flags["environment"] != "Development":
                     raise ValueError("Only Development flag baselines are supported")
         analysis_id = f"sa_{uuid4().hex[:12]}"
-        origin = "REAL_REHEARSAL" if rehearsal else "REAL_EXPERIMENT"
+        origin = "REAL_CANARY" if canary else "REAL_REHEARSAL" if rehearsal else "REAL_EXPERIMENT"
         with store.transaction():
             store.execute("BEGIN IMMEDIATE")
             store.execute(

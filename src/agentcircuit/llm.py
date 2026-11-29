@@ -9,6 +9,7 @@ import random
 import time
 from collections import deque
 from collections.abc import Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol
 
@@ -72,6 +73,25 @@ class LLMRequestBudgetExceeded(RuntimeError):
     """Raised before sending a request that would exceed the live safety budget."""
 
 
+def inference_failure(exc: Exception) -> str:
+    """Report recovery steps without including a provider payload or request data."""
+    if isinstance(exc, LLMRequestBudgetExceeded):
+        return "Groq allowance or another worker blocked this request. Check quota and resume."
+    status = getattr(exc, "status_code", None)
+    code = getattr(exc, "code", None)
+    if status == 429:
+        return "Groq rate limit reached. Wait for the quota window to recover, then resume."
+    if status == 400 and code == "tool_use_failed":
+        return "Groq rejected generated tool arguments. No rejected tool call was executed."
+    if status == 400:
+        return "Groq rejected the request. Check the model and tool contract before resuming."
+    if status in {401, 403}:
+        return "Groq credentials or model access were rejected. Check local settings, then resume."
+    if type(status) is int and status >= 500:
+        return "Groq service failed. Wait for recovery, then resume the saved run."
+    return "Inference stopped. Check provider connectivity and the saved trace before resuming."
+
+
 class OpenAICompatibleLLM:
     """Async OpenAI client. `safe_groq=True` enables a bounded, opt-in Groq mode."""
 
@@ -108,6 +128,7 @@ class OpenAICompatibleLLM:
         self._sleep, self._clock, self._rng = sleep, clock, rng
         self._history: deque[tuple[float, int]] = deque()
         self._request_count = self._token_count = 0
+        self._requests_dispatched = 0
         self._input_tokens = self._output_tokens = self._successes = 0
         self._rate_limits = 0
         self._wait_seconds = 0.0
@@ -120,6 +141,7 @@ class OpenAICompatibleLLM:
         return {
             "model": self._default_model,
             "requests_attempted": self._request_count,
+            "requests_dispatched": self._requests_dispatched,
             "successful_completions": self._successes,
             "input_tokens": self._input_tokens,
             "output_tokens": self._output_tokens,
@@ -209,15 +231,27 @@ class OpenAICompatibleLLM:
             for attempt in range(3):
                 try:
                     await self._reserve(estimate)
-                    if self._quota is not None:
-                        ticket = self._quota.reserve(estimate)
-                    raw = await self._client.chat.completions.with_raw_response.create(**payload)
-                    response = raw.parse()
+                    slot = getattr(self._quota, "execution_slot", nullcontext)
+                    with slot():
+                        if self._quota is not None:
+                            ticket = self._quota.reserve(estimate)
+                        self._requests_dispatched += 1
+                        raw = await self._client.chat.completions.with_raw_response.create(
+                            **payload
+                        )
                     headers = {str(k).lower(): str(v) for k, v in raw.headers.items()}
+                    observer = getattr(self._quota, "observe_headers", None)
+                    if observer is not None and ticket is not None:
+                        observer(ticket, headers)
+                    response = raw.parse()
                     break
                 except Exception as exc:
                     if getattr(exc, "status_code", None) == 429:
                         self._rate_limits += 1
+                        response_headers = getattr(getattr(exc, "response", None), "headers", {})
+                        observer = getattr(self._quota, "observe_headers", None)
+                        if observer is not None and ticket is not None:
+                            observer(ticket, response_headers)
                     if not self._safe_groq:
                         if attempt == 0:
                             # Preserve the legacy client's original three-attempt behavior.
@@ -236,6 +270,12 @@ class OpenAICompatibleLLM:
                 raise RuntimeError("LLM retry loop exhausted")
 
         message = response.choices[0].message
+        usage = response.usage
+        if self._quota is not None and ticket is not None and usage is not None:
+            self._quota.record(ticket, usage.prompt_tokens + usage.completion_tokens)
+        if self._safe_groq and usage is not None:
+            self._input_tokens += usage.prompt_tokens
+            self._output_tokens += usage.completion_tokens
         tool_calls = tuple(
             ToolRequest(
                 name=call.function.name,
@@ -244,9 +284,6 @@ class OpenAICompatibleLLM:
             )
             for call in (message.tool_calls or [])
         )
-        usage = response.usage
-        if self._quota is not None and ticket is not None and usage is not None:
-            self._quota.record(ticket, usage.prompt_tokens + usage.completion_tokens)
         result = LLMResult(
             content=message.content,
             tool_calls=tool_calls,
@@ -259,8 +296,6 @@ class OpenAICompatibleLLM:
         )
         if self._safe_groq:
             self._successes += 1
-            self._input_tokens += result.input_tokens
-            self._output_tokens += result.output_tokens
             self._rate_headers = {
                 key: value for key, value in headers.items() if key.startswith("x-ratelimit-")
             }

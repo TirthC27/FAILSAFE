@@ -72,10 +72,13 @@ def test_stratified_final_and_rehearsal_subset():
 
 @pytest.mark.asyncio
 async def test_live_final_requires_completed_live_rehearsal(tmp_path, monkeypatch):
+    from agentcircuit.sim import runner
+
     monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
     monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-20b")
     monkeypatch.setenv("LLM_MAX_CONCURRENCY", "1")
     monkeypatch.setenv("FLAGSMITH_API_URL", "https://edge.api.flagsmith.com/api/v1/")
+    monkeypatch.setattr(runner, "groq_settings", lambda: runner.Settings.from_env(read_only=True))
     args = argparse.Namespace(
         mode="experiment",
         database=tmp_path / "case.db",

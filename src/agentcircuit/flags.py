@@ -89,13 +89,14 @@ class FlagsmithService:
         client: Any | None = None,
         *,
         flag_names: Mapping[str, str] | None = None,
+        enable_events: bool = True,
     ) -> None:
         if client is None:
             from flagsmith import Flagsmith
 
             client = Flagsmith(
                 environment_key=settings.require_flagsmith(),
-                enable_events=True,
+                enable_events=enable_events,
                 api_url=settings.flagsmith_api_url,
                 request_timeout_seconds=1.5,
             )

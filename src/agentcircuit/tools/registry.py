@@ -121,6 +121,8 @@ TOOL_SCHEMAS = [
 class ToolRegistry:
     """Exposes only named tools, validates arguments, and supports scenario failures."""
 
+    definitions = TOOL_SCHEMAS
+
     def __init__(self, store: Store, *, customer_id: str | None = None) -> None:
         self.store = store
         self.customer_id = customer_id
@@ -136,7 +138,7 @@ class ToolRegistry:
 
     @property
     def schemas(self) -> list[dict[str, Any]]:
-        return [json.loads(json.dumps(schema)) for schema in TOOL_SCHEMAS]
+        return [json.loads(json.dumps(schema)) for schema in self.definitions]
 
     @property
     def names(self) -> frozenset[str]:
@@ -145,7 +147,7 @@ class ToolRegistry:
     def validate_arguments(self, name: str, arguments: dict[str, Any]) -> str | None:
         """Validate provider arguments against the same schema supplied to the model."""
         schema = next(
-            s["function"]["parameters"] for s in TOOL_SCHEMAS if s["function"]["name"] == name
+            s["function"]["parameters"] for s in self.definitions if s["function"]["name"] == name
         )
         properties = schema["properties"]
         if (
@@ -169,7 +171,7 @@ class ToolRegistry:
 
     def scoped(self, customer_id: str) -> ToolRegistry:
         """Bind all order lookups to the trusted customer supplied by the caller."""
-        return ToolRegistry(self.store, customer_id=customer_id)
+        return type(self)(self.store, customer_id=customer_id)
 
     def _order_accessible(self, order_id: str) -> bool:
         return self.customer_id is None or bool(

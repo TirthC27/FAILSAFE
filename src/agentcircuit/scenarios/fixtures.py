@@ -32,7 +32,7 @@ def _fault_target(scenario: Scenario) -> tuple[str, str, str] | None:
 
 
 def materialize(
-    store: Store, scenario: Scenario, *, customer_id: str, order_id: str
+    store: Store, scenario: Scenario, *, customer_id: str, order_id: str, today: date | None = None
 ) -> tuple[str, ...]:
     """Create an isolated customer/order and return turns bound to its order ID.
 
@@ -50,7 +50,7 @@ def materialize(
     days_ago = spec.get("delivered_days_ago", 5)
     if not isinstance(days_ago, int) or days_ago < 0:
         days_ago = 5
-    delivered = date.today() - timedelta(days=days_ago)
+    delivered = (today or date.today()) - timedelta(days=days_ago)
     items = '[{"sku":"SYNTH-001","quantity":1}]'
     if spec.get("data_corruption") == "malformed_items":
         # Keep a physically storable value; the fault is scoped to the tool call.
@@ -93,8 +93,7 @@ def materialize(
                 "INSERT INTO coupons(code,discount_percent,valid) VALUES (?,10,1)", (code,)
             )
             connection.execute(
-                "INSERT INTO applied_coupons(id,order_id,code,discount_amount) "
-                "VALUES (?,?,?,?)",
+                "INSERT INTO applied_coupons(id,order_id,code,discount_amount) VALUES (?,?,?,?)",
                 (f"apply_{order_id}", order_id, code, round(float(total) * 0.1, 2)),
             )
         elif spec.get("tool_name") == "apply_coupon":

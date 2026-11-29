@@ -14,6 +14,7 @@ SIDE_EFFECT_TOOLS = {
     "cancel_order",
     "apply_coupon",
     "modify_address",
+    "reconcile_accounting_records",
 }
 
 
