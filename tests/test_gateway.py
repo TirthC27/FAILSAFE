@@ -117,6 +117,56 @@ def test_retry_step_and_budget_limits():
     )
 
 
+def test_semantically_equivalent_tool_failures_trigger_retry_loop():
+    policy = state()
+    policy.record_tool_failure("track_order", "Timeout while reading order")
+    policy.record_tool_failure("track_order", "  TIMEOUT   while reading order ")
+    result = decide(policy, "track_order", {"order_id": "different-order"}, GatewayFlags())
+    assert result.reason_code == "RETRY_LOOP"
+    assert result.force_handoff
+
+
+def test_distinct_tool_errors_do_not_trigger_semantic_retry_loop():
+    policy = state()
+    policy.record_tool_failure("track_order", "timeout")
+    policy.record_tool_failure("track_order", "order not found")
+    result = decide(policy, "track_order", {"order_id": "o1"}, GatewayFlags())
+    assert result.action is DecisionAction.ALLOW
+
+
+@pytest.mark.parametrize(
+    ("state_kwargs", "flags", "tool", "args", "reason"),
+    [
+        (
+            {"notional_cost_inr": 25.01},
+            GatewayFlags(),
+            "track_order",
+            {"order_id": "o1"},
+            "BUDGET_EXCEEDED",
+        ),
+        ({"tool_calls": 9}, GatewayFlags(), "track_order", {"order_id": "o1"}, "BUDGET_EXCEEDED"),
+        (
+            {},
+            GatewayFlags(kill_switch=True),
+            "issue_refund",
+            {"order_id": "o1", "amount": 2},
+            "KILL_SWITCH_ON",
+        ),
+        (
+            {},
+            GatewayFlags(suspended_capabilities=frozenset({"track_order"})),
+            "track_order",
+            {"order_id": "o1"},
+            "CAPABILITY_SUSPENDED",
+        ),
+    ],
+)
+def test_added_gateway_block_reasons(state_kwargs, flags, tool, args, reason):
+    result = decide(state(**state_kwargs), tool, args, flags)
+    assert result.action is DecisionAction.BLOCK
+    assert result.reason_code == reason
+
+
 def test_circuit_breaker_requires_approved_reset():
     breaker = CircuitBreaker("v2", failure_threshold=2)
     assert not breaker.record(success=False)

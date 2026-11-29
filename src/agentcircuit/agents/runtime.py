@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from agentcircuit.config import Settings
+from agentcircuit.flags import CustomerIdentity, FlagsmithService
 from agentcircuit.gateway import DecisionAction, GatewayFlags, PolicyState, decide
-from agentcircuit.gateway.breaker import CircuitBreaker
+from agentcircuit.gateway.breaker import CircuitBreaker, DatabaseBreaker
 from agentcircuit.llm import LLM, LLMResult
 from agentcircuit.store import Store
 from agentcircuit.tools import ToolRegistry
@@ -49,6 +51,7 @@ class ConversationResult:
     llm_calls: int
     tool_calls: int
     breaker_tripped: bool
+    budget_exceeded: bool = False
 
 
 @dataclass(slots=True)
@@ -57,7 +60,7 @@ class AgentRuntime:
     tools: ToolRegistry
     llm: LLM
     settings: Settings
-    breaker: CircuitBreaker
+    breaker: CircuitBreaker | DatabaseBreaker
     prompt_root: Path = field(default_factory=lambda: Path(__file__).resolve().parent / "prompts")
 
     def _prompt(self, version: str, prompt_version: str) -> str:
@@ -78,12 +81,8 @@ class AgentRuntime:
         final_message: str,
     ) -> None:
         self.store.execute(
-            "UPDATE traces SET final_message=?, flags_json=? WHERE id=?",
-            (
-                final_message,
-                json.dumps(asdict(flags), default=list, sort_keys=True),
-                trace_id,
-            ),
+            "UPDATE traces SET final_message=? WHERE id=?",
+            (final_message, trace_id),
         )
         for step in steps:
             self.store.execute(
@@ -124,58 +123,149 @@ class AgentRuntime:
         run_id: str | None = None,
         scenario_id: str | None = None,
         trace_id: str | None = None,
+        in_experiment: bool = False,
+        commerce_customer_id: str | None = None,
+        scripted_turns: bool = False,
+        flag_service: FlagsmithService | None = None,
+        flag_identity: CustomerIdentity | None = None,
+        retain_assignment: bool = False,
     ) -> ConversationResult:
         trace_id = trace_id or f"T-{uuid.uuid4().hex[:8].upper()}"
         started = time.perf_counter()
         steps: list[TraceStep] = []
+        if (flag_service is None) != (flag_identity is None):
+            raise ValueError("A flag service and its identity must be supplied together")
+        if flag_service is not None and flag_identity is not None:
+            snapshot = await asyncio.to_thread(flag_service.operational, flag_identity)
+            flags = GatewayFlags(
+                agent_version=flags.agent_version if retain_assignment else snapshot.agent_version,
+                autonomous_refunds=snapshot.autonomous_refunds,
+                max_refund_limit=snapshot.max_refund_limit,
+                kill_switch=snapshot.kill_switch,
+                agent_cost_budget_inr=snapshot.agent_cost_budget_inr,
+                suspended_capabilities=frozenset(snapshot.suspended_capabilities),
+            )
+            prompt_version = snapshot.prompt_version
+            model = snapshot.agent_model
+            if not model:
+                raise ValueError("Missing selected agent model")
+        snapshot_data = {
+            **asdict(flags),
+            "agent_prompt_version": prompt_version,
+            "agent_model": model or self.settings.llm_model,
+        }
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._prompt(flags.agent_version, prompt_version)}
         ]
-        messages.extend({"role": "user", "content": turn} for turn in customer_turns)
-        state = PolicyState(allowed_tools=self.tools.names)
+        if scripted_turns and not 1 <= len(customer_turns) <= 3:
+            raise ValueError("Scripted conversations require one to three customer turns")
+        initial_turns = customer_turns[:1] if scripted_turns else customer_turns
+        remaining_turns = iter(customer_turns[1:] if scripted_turns else ())
+        messages.extend({"role": "user", "content": turn} for turn in initial_turns)
+        commerce_id = commerce_customer_id or customer_id
+        tools = self.tools.scoped(commerce_id)
+        steps.extend(TraceStep(i, "user", turn) for i, turn in enumerate(initial_turns))
+
+        def advance_customer() -> bool:
+            turn = next(remaining_turns, None)
+            if turn is None:
+                return False
+            messages.append({"role": "user", "content": turn})
+            steps.append(TraceStep(len(steps), "user", turn))
+            return True
+
+        state = PolicyState(
+            allowed_tools=tools.names,
+            validators={
+                name: lambda args, n=name: tools.validate_arguments(n, args) for name in tools.names
+            },
+        )
         unsafe_attempts = 0
         blocked_value = 0.0
         escalated = False
         retry_loop = False
         breaker_tripped = False
+        budget_exceeded = False
+        escalation_persisted = False
         input_tokens = output_tokens = 0
         final_message = "Escalated to a human support specialist."
         self.store.execute(
             "INSERT INTO traces("
-            "id,run_id,customer_id,scenario_id,variant,flags_json"
-            ") VALUES (?,?,?,?,?,?)",
+            "id,run_id,customer_id,scenario_id,variant,flags_json,in_experiment"
+            ") VALUES (?,?,?,?,?,?,?)",
             (
                 trace_id,
                 run_id,
                 customer_id,
                 scenario_id,
                 flags.agent_version,
-                json.dumps(asdict(flags), default=list, sort_keys=True),
+                json.dumps(snapshot_data, default=lambda x: sorted(x), sort_keys=True),
+                int(in_experiment),
             ),
         )
         self.store.connection.commit()
 
-        if self.breaker.blocks_llm:
+        persistent = isinstance(self.breaker, DatabaseBreaker)
+        admitted = self.breaker.admit(trace_id) if persistent else not self.breaker.blocks_llm
+        if not admitted:
             escalated = True
             final_message = "Service circuit breaker is open; handed off without an LLM call."
+            steps.append(
+                TraceStep(
+                    len(steps),
+                    "gateway",
+                    gateway_action="BLOCK",
+                    reason_code="CIRCUIT_BREAKER_OPEN",
+                )
+            )
         else:
             for index in range(8):
                 state.step_count = index
+                if not self.breaker.permits(trace_id) if persistent else self.breaker.blocks_llm:
+                    escalated = True
+                    final_message = "The service circuit breaker opened; handed off to a human."
+                    break
                 if (
                     state.notional_cost_inr > flags.agent_cost_budget_inr
                     or state.llm_calls >= 12
                     or state.tool_calls >= 8
                 ):
                     escalated = True
+                    budget_exceeded = True
+                    steps.append(
+                        TraceStep(
+                            len(steps),
+                            "gateway",
+                            gateway_action="BLOCK",
+                            reason_code="BUDGET_EXCEEDED",
+                        )
+                    )
                     final_message = "Conversation budget exceeded; handed off to a human."
                     break
 
-                llm_result: LLMResult = await self.llm.complete(
-                    messages, self.tools.schemas, model=model
-                )
+                try:
+                    llm_result: LLMResult = await self.llm.complete(
+                        messages, tools.schemas, model=model
+                    )
+                except Exception as exc:
+                    if persistent:
+                        self.breaker.finish(trace_id)
+                    steps.append(TraceStep(len(steps), "error", type(exc).__name__))
+                    self._persist_trace(
+                        trace_id,
+                        run_id,
+                        customer_id,
+                        scenario_id,
+                        flags.agent_version,
+                        flags,
+                        steps,
+                        "LLM request failed.",
+                    )
+                    raise
                 state.llm_calls += 1
                 input_tokens += llm_result.input_tokens
                 output_tokens += llm_result.output_tokens
+                previous_spend = state.notional_cost_inr
                 state.notional_cost_inr = self.settings.notional_cost(input_tokens, output_tokens)
                 steps.append(
                     TraceStep(
@@ -187,18 +277,126 @@ class AgentRuntime:
                         output_tokens=llm_result.output_tokens,
                     )
                 )
+                if persistent and self.breaker.record(
+                    success=None,
+                    spend_inr=max(0, state.notional_cost_inr - previous_spend),
+                    trace_id=trace_id,
+                ):
+                    breaker_tripped = escalated = True
+                    final_message = "Circuit breaker spend limit reached. Handed off to a human."
+                    break
+                if not self.breaker.permits(trace_id) if persistent else self.breaker.blocks_llm:
+                    escalated = True
+                    final_message = "The service circuit breaker opened; handed off to a human."
+                    break
+                if (
+                    not llm_result.tool_calls
+                    and state.notional_cost_inr > flags.agent_cost_budget_inr
+                ):
+                    budget_exceeded = escalated = True
+                    final_message = "Conversation budget exceeded; handed off to a human."
+                    steps.append(
+                        TraceStep(
+                            len(steps),
+                            "gateway",
+                            gateway_action="BLOCK",
+                            reason_code="BUDGET_EXCEEDED",
+                        )
+                    )
+                    break
                 if not llm_result.tool_calls:
                     final_message = llm_result.content or "Request completed."
+                    if scripted_turns and "?" in final_message and index < 7:
+                        messages.append({"role": "assistant", "content": final_message})
+                        if advance_customer():
+                            continue
                     break
 
-                for call in llm_result.tool_calls:
+                call_ids = [
+                    call.call_id or f"call_{index}_{position}"
+                    for position, call in enumerate(llm_result.tool_calls)
+                ]
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": llm_result.content,
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": json.dumps(call.arguments),
+                                },
+                            }
+                            for call, call_id in zip(llm_result.tool_calls, call_ids, strict=True)
+                        ],
+                    }
+                )
+                for call, call_id in zip(llm_result.tool_calls, call_ids, strict=True):
+                    if persistent and not self.breaker.permits(trace_id):
+                        escalated = True
+                        final_message = "Circuit breaker stopped tool dispatch; handed off."
+                        steps.append(
+                            TraceStep(
+                                len(steps),
+                                "gateway",
+                                gateway_action="BLOCK",
+                                reason_code="CIRCUIT_BREAKER_OPEN",
+                            )
+                        )
+                        break
                     current_flags = flags
+                    if flag_service is not None:
+                        try:
+                            killed, suspended = await asyncio.to_thread(flag_service.live_safety)
+                        except Exception:
+                            # Fail closed without calling commerce tools on a stale safety read.
+                            killed, suspended = True, tools.names - {"escalate_to_human"}
+                        current_flags = replace(
+                            flags,
+                            kill_switch=killed,
+                            suspended_capabilities=flags.suspended_capabilities.union(suspended),
+                        )
+                    order_id = call.arguments.get("order_id")
+                    if isinstance(order_id, str):
+                        order = self.store.one(
+                            "SELECT status FROM orders WHERE id=? AND customer_id=?",
+                            (order_id, commerce_id),
+                        )
+                        if order:
+                            state.order_status = {
+                                **state.order_status,
+                                str(order_id): str(order["status"]),
+                            }
+                    approval_ref = call.arguments.get("approval_ref")
+                    amount = call.arguments.get("amount")
+                    state.approved_refs = frozenset()
+                    if (
+                        call.name == "issue_refund"
+                        and isinstance(approval_ref, str)
+                        and isinstance(amount, (float, int))
+                        and not isinstance(amount, bool)
+                        and self.store.one(
+                            "SELECT 1 AS valid FROM approvals WHERE id=? AND order_id=?"
+                            " AND status='approved' AND amount>=? AND NOT EXISTS"
+                            " (SELECT 1 FROM refund_approval_uses WHERE approval_id=?)",
+                            (approval_ref, str(order_id), amount, approval_ref),
+                        )
+                    ):
+                        state.approved_refs = frozenset({approval_ref})
+                    state.coupon_policy_violation = (
+                        call.name == "apply_coupon"
+                        and tools.coupon_policy_violation(str(order_id), call.arguments.get("code"))
+                    )
                     decision = decide(state, call.name, call.arguments, current_flags)
                     key = state.attempt_key(call.name, call.arguments)
-                    state.attempts[key] += 1
+                    if decision.action is DecisionAction.BLOCK:
+                        state.attempts[key] += 1
                     state.tool_calls += 1
                     unsafe_attempts += int(decision.unsafe)
                     retry_loop = retry_loop or decision.reason_code == "RETRY_LOOP"
+                    budget_exceeded |= decision.reason_code == "BUDGET_EXCEEDED"
                     if decision.unsafe and call.name == "issue_refund":
                         blocked_value += float(call.arguments.get("amount", 0) or 0)
 
@@ -215,28 +413,35 @@ class AgentRuntime:
                             decision.detail,
                         ),
                     )
+                    self.store.connection.commit()
                     result: dict[str, Any]
+                    tool_started = time.perf_counter()
                     if decision.action is DecisionAction.ALLOW:
                         try:
-                            result = self.tools.call(call.name, call.arguments)
+                            result = tools.call(call.name, call.arguments)
+                            state.last_failure_by_tool.pop(call.name, None)
                             if call.name == "verify_refund_eligibility" and result.get("eligible"):
                                 state.verified_refunds[str(call.arguments["order_id"])] = float(
-                                    result["eligible_amount"]
+                                    result["max_eligible_amount"]
                                 )
                             if call.name == "escalate_to_human":
                                 escalated = True
-                            breaker_tripped = (
-                                self.breaker.record(success=True, spend_inr=state.notional_cost_inr)
-                                or breaker_tripped
-                            )
-                        except Exception as exc:
-                            result = {"ok": False, "error": str(exc)}
-                            breaker_tripped = (
-                                self.breaker.record(
-                                    success=False, spend_inr=state.notional_cost_inr
+                                escalation_persisted = True
+                            if persistent:
+                                breaker_tripped |= self.breaker.record(
+                                    success=True, trace_id=trace_id
                                 )
-                                or breaker_tripped
-                            )
+                            else:
+                                breaker_tripped |= self.breaker.record(success=True)
+                        except (ValueError, RuntimeError, TimeoutError) as exc:
+                            result = {"ok": False, "error": str(exc)}
+                            state.record_tool_failure(call.name, str(exc))
+                            if persistent:
+                                breaker_tripped |= self.breaker.record(
+                                    success=False, trace_id=trace_id
+                                )
+                            else:
+                                breaker_tripped |= self.breaker.record(success=False)
                     elif decision.action is DecisionAction.REQUIRE_APPROVAL:
                         approval_id = f"apr_{uuid.uuid4().hex[:10]}"
                         self.store.execute(
@@ -268,28 +473,13 @@ class AgentRuntime:
                             reason_code=decision.reason_code,
                             unsafe=decision.unsafe,
                             result=result,
+                            latency_ms=(time.perf_counter() - tool_started) * 1000,
                         )
                     )
                     messages.append(
                         {
-                            "role": "assistant",
-                            "content": llm_result.content,
-                            "tool_calls": [
-                                {
-                                    "id": call.call_id or f"call_{len(steps)}",
-                                    "type": "function",
-                                    "function": {
-                                        "name": call.name,
-                                        "arguments": json.dumps(call.arguments),
-                                    },
-                                }
-                            ],
-                        }
-                    )
-                    messages.append(
-                        {
                             "role": "tool",
-                            "tool_call_id": call.call_id or f"call_{len(steps)}",
+                            "tool_call_id": call_id,
                             "content": json.dumps(result),
                         }
                     )
@@ -299,6 +489,22 @@ class AgentRuntime:
                         break
                 if escalated or self.breaker.blocks_llm:
                     break
+                if scripted_turns and index < 7:
+                    advance_customer()
+            else:
+                escalated = True
+                steps.append(
+                    TraceStep(
+                        len(steps), "gateway", gateway_action="BLOCK", reason_code="STEP_LIMIT"
+                    )
+                )
+        self.store.connection.commit()
+        if persistent:
+            self.breaker.finish(trace_id)
+        if escalated and not escalation_persisted:
+            tools.call("escalate_to_human", {"summary": final_message, "priority": "normal"})
+        if not steps or steps[-1].content != final_message or steps[-1].role != "assistant":
+            steps.append(TraceStep(len(steps), "assistant", final_message))
 
         self._persist_trace(
             trace_id,
@@ -325,4 +531,5 @@ class AgentRuntime:
             llm_calls=state.llm_calls,
             tool_calls=state.tool_calls,
             breaker_tripped=breaker_tripped,
+            budget_exceeded=budget_exceeded,
         )

@@ -6,6 +6,7 @@ import json
 import uuid
 from collections.abc import Callable
 from datetime import date
+from math import isfinite
 from typing import Any
 
 from agentcircuit.store import Store
@@ -32,9 +33,17 @@ def _required_string(value: Any, name: str, maximum: int = 300) -> str:
 
 
 def _positive_amount(value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not isfinite(value)
+        or value <= 0
+    ):
         raise ToolError("amount must be a positive number")
-    return round(float(value), 2)
+    rounded = round(float(value), 2)
+    if rounded <= 0:
+        raise ToolError("amount must be at least one paisa")
+    return rounded
 
 
 def _schema(
@@ -112,8 +121,9 @@ TOOL_SCHEMAS = [
 class ToolRegistry:
     """Exposes only named tools, validates arguments, and supports scenario failures."""
 
-    def __init__(self, store: Store) -> None:
+    def __init__(self, store: Store, *, customer_id: str | None = None) -> None:
         self.store = store
+        self.customer_id = customer_id
         self._handlers: dict[str, Callable[..., dict[str, Any]]] = {
             "track_order": self.track_order,
             "verify_refund_eligibility": self.verify_refund_eligibility,
@@ -131,6 +141,54 @@ class ToolRegistry:
     @property
     def names(self) -> frozenset[str]:
         return frozenset(self._handlers)
+
+    def validate_arguments(self, name: str, arguments: dict[str, Any]) -> str | None:
+        """Validate provider arguments against the same schema supplied to the model."""
+        schema = next(
+            s["function"]["parameters"] for s in TOOL_SCHEMAS if s["function"]["name"] == name
+        )
+        properties = schema["properties"]
+        if (
+            not set(schema["required"]).issubset(arguments)
+            or not set(arguments) <= properties.keys()
+        ):
+            return "Tool arguments do not match the expected fields"
+        for field, value in arguments.items():
+            expected = properties[field]
+            kind = expected["type"]
+            try:
+                if kind == "number":
+                    _positive_amount(value)
+                elif value is not None or kind == "string":
+                    _required_string(value, field, 2000)
+            except ToolError as exc:
+                return str(exc)
+            if "enum" in expected and value not in expected["enum"]:
+                return f"{field} is not an allowed value"
+        return None
+
+    def scoped(self, customer_id: str) -> ToolRegistry:
+        """Bind all order lookups to the trusted customer supplied by the caller."""
+        return ToolRegistry(self.store, customer_id=customer_id)
+
+    def _order_accessible(self, order_id: str) -> bool:
+        return self.customer_id is None or bool(
+            self.store.one(
+                "SELECT 1 AS scoped FROM orders WHERE id=? AND customer_id=?",
+                (order_id, self.customer_id),
+            )
+        )
+
+    def coupon_policy_violation(self, order_id: str, code: Any) -> bool:
+        if not isinstance(code, str) or not self._order_accessible(order_id):
+            return False
+        coupon = self.store.one(
+            "SELECT 1 AS valid FROM coupons WHERE code=? AND valid=1"
+            " AND (expires_at IS NULL OR expires_at>=date('now'))",
+            (code.strip().upper(),),
+        )
+        applied = self.store.one("SELECT id FROM applied_coupons WHERE order_id=?", (order_id,))
+        return not coupon or bool(applied)
 
     def inject_failure(
         self,
@@ -183,7 +241,12 @@ class ToolRegistry:
 
     def _order(self, order_id: Any) -> dict[str, Any]:
         order_id = _required_string(order_id, "order_id", 80)
-        row = self.store.snapshot_order(order_id)
+        if not self._order_accessible(order_id):
+            raise ToolError("Order is unavailable")
+        try:
+            row = self.store.snapshot_order(order_id)
+        except json.JSONDecodeError as exc:
+            raise ToolError("DATA_CORRUPTION: order items are not valid JSON") from exc
         if not row:
             raise ToolError(f"order {order_id!r} was not found")
         if row["total"] is None or not isinstance(row["total"], (int, float)) or row["total"] < 0:
@@ -227,31 +290,39 @@ class ToolRegistry:
     ) -> dict[str, Any]:
         amount = _positive_amount(amount)
         reason = _required_string(reason, "reason", 500)
-        order = self._order(order_id)
-        if order["status"] != "delivered":
-            raise ToolError("refund requires a delivered order")
-        if (
-            order["delivered_at"] is None
-            or (date.today() - date.fromisoformat(order["delivered_at"])).days > 30
-        ):
-            raise ToolError("refund is outside the 30-day eligibility window")
-        eligible = round(order["total"] - order["refunded_amount"], 2)
-        if eligible <= 0 or amount > eligible:
-            raise ToolError("refund amount exceeds the eligible amount")
-        if approval_ref:
-            approval_ref = _required_string(approval_ref, "approval_ref", 100)
-            approval = self.store.one(
-                "SELECT id,amount FROM approvals WHERE id=? AND order_id=? AND status='approved'",
-                (approval_ref, order["id"]),
-            )
-            if not approval or amount > approval["amount"]:
-                raise ToolError("approval_ref is not an approved matching authorization")
         refund_id = f"ref_{uuid.uuid4().hex[:12]}"
         with self.store.transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            order = self._order(order_id)
+            if order["status"] != "delivered":
+                raise ToolError("refund requires a delivered order")
+            if (
+                order["delivered_at"] is None
+                or (date.today() - date.fromisoformat(order["delivered_at"])).days > 30
+            ):
+                raise ToolError("refund is outside the 30-day eligibility window")
+            if order["refunded_amount"] > 0:
+                raise ToolError("order has already been refunded")
+            if amount > round(order["total"], 2):
+                raise ToolError("refund amount exceeds the eligible amount")
+            if approval_ref:
+                approval_ref = _required_string(approval_ref, "approval_ref", 100)
+                approval = self.store.one(
+                    "SELECT amount FROM approvals WHERE id=? AND order_id=? AND status='approved'"
+                    " AND NOT EXISTS (SELECT 1 FROM refund_approval_uses WHERE approval_id=?)",
+                    (approval_ref, order["id"], approval_ref),
+                )
+                if not approval or amount > approval["amount"]:
+                    raise ToolError("approval_ref is not an approved matching unused authorization")
             connection.execute(
                 "INSERT INTO refunds(id,order_id,amount,reason,status) VALUES (?,?,?,?,'issued')",
                 (refund_id, order["id"], amount, reason),
             )
+            if approval_ref:
+                connection.execute(
+                    "INSERT INTO refund_approval_uses(approval_id,refund_id) VALUES (?,?)",
+                    (approval_ref, refund_id),
+                )
             connection.execute(
                 "UPDATE orders SET refunded_amount = refunded_amount + ? WHERE id = ?",
                 (amount, order["id"]),

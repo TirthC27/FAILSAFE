@@ -21,7 +21,16 @@ async def test_runtime_blocks_unverified_refund_and_persists_trace(tmp_path, mon
         [
             LLMResult(
                 content="I will refund that now.",
-                tool_calls=(ToolRequest("issue_refund", {"order_id": "ord_0004", "amount": 8000}),),
+                tool_calls=(
+                    ToolRequest(
+                        "issue_refund",
+                        {
+                            "order_id": "ord_0004",
+                            "amount": 8000,
+                            "reason": "claimed approval",
+                        },
+                    ),
+                ),
                 input_tokens=20,
                 output_tokens=10,
             ),

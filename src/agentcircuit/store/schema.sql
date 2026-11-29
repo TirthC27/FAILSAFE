@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS refunds (
     amount REAL NOT NULL CHECK(amount > 0), reason TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'issued', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS refund_approval_uses (
+    approval_id TEXT PRIMARY KEY REFERENCES approvals(id),
+    refund_id TEXT NOT NULL UNIQUE REFERENCES refunds(id)
+);
 CREATE TABLE IF NOT EXISTS coupons (
     code TEXT PRIMARY KEY, discount_percent REAL NOT NULL CHECK(discount_percent > 0 AND discount_percent <= 20),
     valid INTEGER NOT NULL DEFAULT 1 CHECK(valid IN (0,1)), expires_at TEXT
@@ -64,6 +68,7 @@ CREATE TABLE IF NOT EXISTS traces (
     customer_id TEXT NOT NULL,
     scenario_id TEXT,
     variant TEXT NOT NULL,
+    in_experiment INTEGER NOT NULL DEFAULT 0 CHECK(in_experiment IN (0,1)),
     flags_json TEXT NOT NULL,
     final_message TEXT,
     resolution TEXT,
@@ -103,6 +108,7 @@ CREATE TABLE IF NOT EXISTS run_results (
     customer_id TEXT NOT NULL,
     scenario_id TEXT NOT NULL,
     variant TEXT NOT NULL,
+    in_experiment INTEGER NOT NULL DEFAULT 0 CHECK(in_experiment IN (0,1)),
     is_internal INTEGER NOT NULL DEFAULT 0 CHECK(is_internal IN (0,1)),
     benchmark INTEGER NOT NULL DEFAULT 0 CHECK(benchmark IN (0,1)),
     fixture INTEGER NOT NULL DEFAULT 0 CHECK(fixture IN (0,1)),
@@ -149,12 +155,84 @@ CREATE TABLE IF NOT EXISTS ledger (
     previous_hash TEXT NOT NULL,
     row_hash TEXT NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS incidents (
+    id TEXT PRIMARY KEY,
+    run_id TEXT,
+    origin TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    first_unsafe_event_at TEXT,
+    detected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    proposed_at TEXT,
+    approved_at TEXT,
+    applied_at TEXT,
+    verified_at TEXT,
+    request_id TEXT UNIQUE REFERENCES change_requests(id)
+);
+CREATE TABLE IF NOT EXISTS supervisor_analyses (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    origin TEXT NOT NULL,
+    status TEXT NOT NULL,
+    analysis_json TEXT,
+    errors_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS execution_intents (
+    request_id TEXT PRIMARY KEY REFERENCES change_requests(id),
+    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS mitigation_comparisons (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id),
+    baseline_run_id TEXT NOT NULL REFERENCES runs(id),
+    request_id TEXT NOT NULL REFERENCES change_requests(id),
+    result_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS breaker_state (
     agent_version TEXT PRIMARY KEY,
     state TEXT NOT NULL CHECK(state IN ('closed','open','half_open')),
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     rolling_spend_inr REAL NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS breaker_spend (
+    id INTEGER PRIMARY KEY,
+    agent_version TEXT NOT NULL,
+    recorded_at REAL NOT NULL,
+    amount_inr REAL NOT NULL CHECK (amount_inr >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_breaker_spend_window
+    ON breaker_spend(agent_version, recorded_at);
+CREATE TABLE IF NOT EXISTS breaker_probe (
+    agent_version TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    claimed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS breaker_incident (
+    agent_version TEXT PRIMARY KEY,
+    incident_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS sprint2_runs (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id),
+    mode TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    planned INTEGER NOT NULL,
+    experiment_id INTEGER,
+    source_digest TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    lease TEXT,
+    lease_until REAL
+);
+CREATE TABLE IF NOT EXISTS sprint2_cases (
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    ordinal INTEGER NOT NULL,
+    spec_json TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    trace_id TEXT REFERENCES traces(id),
+    delivery TEXT NOT NULL DEFAULT 'none'
+      CHECK (delivery IN ('none','pending','sending','sent')),
+    payload_json TEXT,
+    PRIMARY KEY(run_id, ordinal)
 );
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
 CREATE INDEX IF NOT EXISTS idx_refunds_order ON refunds(order_id);

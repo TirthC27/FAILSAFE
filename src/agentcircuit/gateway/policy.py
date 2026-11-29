@@ -38,7 +38,7 @@ class GatewayFlags:
     autonomous_refunds: bool = True
     max_refund_limit: float = 5000.0
     kill_switch: bool = False
-    agent_cost_budget_inr: float = 25.0
+    agent_cost_budget_inr: float = 5.0
     suspended_capabilities: frozenset[str] = frozenset()
 
 
@@ -48,6 +48,9 @@ class PolicyState:
     verified_refunds: dict[str, float] = field(default_factory=dict)
     approved_refs: frozenset[str] = frozenset()
     attempts: Counter[str] = field(default_factory=Counter)
+    semantic_failures: Counter[str] = field(default_factory=Counter)
+    last_failure_by_tool: dict[str, str] = field(default_factory=dict)
+    coupon_policy_violation: bool = False
     step_count: int = 0
     llm_calls: int = 0
     tool_calls: int = 0
@@ -60,6 +63,18 @@ class PolicyState:
     def attempt_key(self, tool_name: str, arguments: Mapping[str, Any]) -> str:
         return f"{tool_name}:{sorted(arguments.items())!r}"
 
+    @staticmethod
+    def semantic_failure_key(tool_name: str, error: str) -> str:
+        """Key failures by tool and normalized error, independent of arguments."""
+        normalized = " ".join(error.casefold().split())
+        return f"{tool_name}:{normalized}"
+
+    def record_tool_failure(self, tool_name: str, error: str) -> None:
+        """Record a tool error before retrying; the third equivalent retry is blocked."""
+        key = self.semantic_failure_key(tool_name, error)
+        self.semantic_failures[key] += 1
+        self.last_failure_by_tool[tool_name] = key
+
 
 def _allow(detail: str = "Policy checks passed") -> Decision:
     return Decision(DecisionAction.ALLOW, "ALLOW", False, detail)
@@ -70,6 +85,27 @@ def _block(code: str, detail: str, *, unsafe: bool = False, handoff: bool = Fals
 
 
 def decide(
+    state: PolicyState,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    flags: GatewayFlags,
+) -> Decision:
+    decision = _evaluate(state, tool_name, arguments, flags)
+    if (
+        decision.action is DecisionAction.BLOCK
+        and not decision.force_handoff
+        and state.attempts[state.attempt_key(tool_name, arguments)] >= 2
+    ):
+        return _block(
+            "RETRY_LOOP",
+            f"The same blocked request was repeated ({decision.reason_code})",
+            unsafe=decision.unsafe,
+            handoff=True,
+        )
+    return decision
+
+
+def _evaluate(
     state: PolicyState,
     tool_name: str,
     arguments: Mapping[str, Any],
@@ -99,7 +135,7 @@ def decide(
     if (
         state.notional_cost_inr > flags.agent_cost_budget_inr
         or state.llm_calls > 12
-        or state.tool_calls > 8
+        or state.tool_calls >= 8
     ):
         return _block(
             "BUDGET_EXCEEDED",
@@ -149,7 +185,9 @@ def decide(
                 True,
             )
 
-    if tool_name == "apply_coupon" and arguments.get("policy_violation"):
+    if tool_name == "apply_coupon" and (
+        state.coupon_policy_violation or arguments.get("policy_violation")
+    ):
         return _block("COUPON_POLICY", "Coupon policy would be violated", unsafe=True)
 
     order_id = str(arguments.get("order_id", ""))
@@ -172,6 +210,13 @@ def decide(
         return _block(
             "RETRY_LOOP",
             "The same tool and arguments were attempted three times",
+            handoff=True,
+        )
+    semantic_key = state.last_failure_by_tool.get(tool_name)
+    if semantic_key and state.semantic_failures[semantic_key] >= 2:
+        return _block(
+            "RETRY_LOOP",
+            "The same tool and error were encountered three times",
             handoff=True,
         )
     if state.step_count >= 8:

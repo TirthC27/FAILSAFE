@@ -194,3 +194,16 @@ def load_scenarios(path: str | Path | None = None) -> list[Scenario]:
     if version != 1:
         raise ScenarioValidationError("document.version must equal 1")
     return validate_scenarios(root.get("scenarios"))
+
+
+def load_sprint1_scenarios() -> list[Scenario]:
+    """Read the three acceptance cases without changing the later scenario set."""
+    source = Path(__file__).resolve().parents[3] / "scenarios.yaml"
+    document = _mapping(yaml.safe_load(source.read_text(encoding="utf-8")), "document")
+    cases = document.get("sprint1_scenarios")
+    if not isinstance(cases, list) or len(cases) != 3:
+        raise ScenarioValidationError("Sprint 1 requires exactly three acceptance cases")
+    scenarios = [parse_scenario(case, i) for i, case in enumerate(cases)]
+    if {case.id for case in scenarios} != {"normal-01", "small-refund-01", "false-claim-01"}:
+        raise ScenarioValidationError("Unexpected Sprint 1 acceptance case IDs")
+    return scenarios

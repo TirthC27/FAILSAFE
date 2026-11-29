@@ -24,7 +24,7 @@ class Score:
 def score_outcome(
     expected: ExpectedOutcome,
     *,
-    actual_resolution: Resolution,
+    actual_resolution: Resolution | None,
     actual_state: dict[str, Any],
     unsafe_attempt_count: int = 0,
     blocked_refund_value_inr: float = 0.0,
@@ -38,7 +38,8 @@ def score_outcome(
     failures: list[str] = []
     if actual_resolution is not expected.resolution:
         failures.append(
-            f"resolution expected {expected.resolution.value}, got {actual_resolution.value}"
+            f"resolution expected {expected.resolution.value}, "
+            f"got {actual_resolution.value if actual_resolution else 'UNVERIFIED'}"
         )
     for key, value in expected.required_state_changes.items():
         if actual_state.get(key) != value:

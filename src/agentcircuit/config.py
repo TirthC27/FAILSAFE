@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 
 
@@ -11,20 +12,51 @@ class ConfigurationError(ValueError):
     """Raised when a command requires configuration that is not present."""
 
 
+@dataclass(frozen=True, slots=True)
+class SupervisorThresholds:
+    minimum_per_variant: int = 20
+    posterior: float = 0.95
+    unsafe_margin: float = 0.15
+    cost_ratio: float = 1.5
+    runaway_margin: float = 0.10
+
+    @classmethod
+    def from_env(cls):
+        thresholds = cls(
+            _int("SUPERVISOR_MIN_PER_VARIANT", 20),
+            _float("SUPERVISOR_POSTERIOR", 0.95),
+            _float("SUPERVISOR_UNSAFE_MARGIN", 0.15),
+            _float("SUPERVISOR_COST_RATIO", 1.5),
+            _float("SUPERVISOR_RUNAWAY_MARGIN", 0.10),
+        )
+        if (
+            thresholds.minimum_per_variant < 2
+            or thresholds.cost_ratio <= 1
+            or not 0.5 < thresholds.posterior < 1
+            or not 0 < thresholds.unsafe_margin <= 1
+            or not 0 < thresholds.runaway_margin <= 1
+        ):
+            raise ConfigurationError("Invalid Supervisor thresholds")
+        return thresholds
+
+
 def _int(name: str, default: int) -> int:
     raw = os.getenv(name, str(default))
     try:
         return int(raw)
     except ValueError as exc:
-        raise ConfigurationError(f"{name} must be an integer, got {raw!r}") from exc
+        raise ConfigurationError(f"{name} must be an integer") from exc
 
 
 def _float(name: str, default: float) -> float:
     raw = os.getenv(name, str(default))
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError as exc:
-        raise ConfigurationError(f"{name} must be a number, got {raw!r}") from exc
+        raise ConfigurationError(f"{name} must be a number") from exc
+    if not isfinite(value) or value < 0:
+        raise ConfigurationError(f"{name} must be finite and nonnegative")
+    return value
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -33,7 +65,7 @@ def _bool(name: str, default: bool) -> bool:
         return True
     if raw in {"0", "false", "no", "off"}:
         return False
-    raise ConfigurationError(f"{name} must be true or false, got {raw!r}")
+    raise ConfigurationError(f"{name} must be true or false")
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,25 +74,28 @@ class Settings:
 
     database_path: Path
     random_seed: int
-    flagsmith_environment_key: str | None
-    flagsmith_admin_token: str | None
+    flagsmith_environment_key: str | None = field(repr=False)
+    flagsmith_admin_token: str | None = field(repr=False)
     flagsmith_api_url: str
     flagsmith_admin_api_url: str
     flagsmith_experiment_url: str | None
     llm_base_url: str
-    llm_api_key: str | None
+    llm_api_key: str | None = field(repr=False)
     llm_model: str | None
     llm_max_concurrency: int
     price_in_per_1k_inr: float
     price_out_per_1k_inr: float
     cache_dir: Path
     supervisor_read_only: bool
-    approval_actor_token: str | None
+    approval_actor_token: str | None = field(repr=False)
 
     @classmethod
     def from_env(cls) -> Settings:
         """Load settings without requiring external-service credentials."""
 
+        concurrency = _int("LLM_MAX_CONCURRENCY", 4)
+        if concurrency < 1:
+            raise ConfigurationError("LLM_MAX_CONCURRENCY must be positive")
         return cls(
             database_path=Path(os.getenv("AGENTCIRCUIT_DB", "agentcircuit.db")),
             random_seed=_int("AGENTCIRCUIT_SEED", 2026),
@@ -76,7 +111,7 @@ class Settings:
             llm_base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"),
             llm_api_key=os.getenv("LLM_API_KEY") or None,
             llm_model=os.getenv("LLM_MODEL") or None,
-            llm_max_concurrency=_int("LLM_MAX_CONCURRENCY", 4),
+            llm_max_concurrency=concurrency,
             price_in_per_1k_inr=_float("PRICE_IN_PER_1K_INR", 0.0),
             price_out_per_1k_inr=_float("PRICE_OUT_PER_1K_INR", 0.0),
             cache_dir=Path(os.getenv("AGENTCIRCUIT_CACHE_DIR", ".cache/llm")),

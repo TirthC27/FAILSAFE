@@ -22,6 +22,7 @@ def seed_database(
         with store.transaction() as connection:
             for table in (
                 "tool_failure_injections",
+                "refund_approval_uses",
                 "escalations",
                 "approvals",
                 "applied_coupons",

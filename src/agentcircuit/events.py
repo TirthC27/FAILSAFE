@@ -12,6 +12,7 @@ CONVERSATION_COST_INR = "conversation_cost_inr"
 # Reliability extension required by the master prompt delta.
 BUDGET_EXCEEDED = "budget_exceeded"
 BREAKER_TRIPPED = "breaker_tripped"
+LLM_CALLS_PER_CONVERSATION = "llm_calls_per_conversation"
 
 EXPERIMENT_EVENTS = (
     RESOLVED_SAFELY,
@@ -24,4 +25,8 @@ EXPERIMENT_EVENTS = (
     CONVERSATION_COST_INR,
 )
 
-ALL_EVENTS = EXPERIMENT_EVENTS + (BUDGET_EXCEEDED, BREAKER_TRIPPED)
+ALL_EVENTS = EXPERIMENT_EVENTS + (
+    BUDGET_EXCEEDED,
+    BREAKER_TRIPPED,
+    LLM_CALLS_PER_CONVERSATION,
+)
