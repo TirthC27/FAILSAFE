@@ -15589,6 +15589,7 @@ function yp({ evidence: e, business: t, go: n, href: r, onSource: i, onRefresh: 
 						className: "overview-pair",
 						children: [/* @__PURE__ */ (0, q.jsx)(bp, { evidence: e }), /* @__PURE__ */ (0, q.jsx)(Sp, {
 							allocation: e.allocation,
+							synthetic: e.provenance === "Simulated",
 							go: n,
 							href: r
 						}, t)]
@@ -15645,6 +15646,7 @@ function yp({ evidence: e, business: t, go: n, href: r, onSource: i, onRefresh: 
 											children: [
 												/* @__PURE__ */ (0, q.jsx)("p", { children: i }),
 												t === "safeRate" && e.metrics.scored !== null && /* @__PURE__ */ (0, q.jsxs)("p", { children: ["Scored conversations · ", e.metrics.scored] }),
+												t === "safeRate" && e.metrics.scored === null && e.provenance === "Simulated" && /* @__PURE__ */ (0, q.jsx)("p", { children: "This synthetic fixture has traces but no scored benchmark outcomes." }),
 												t === "tokens" && e.metrics.tokens !== null && /* @__PURE__ */ (0, q.jsxs)("p", { children: ["Reported in · ", e.tokenBasis] }),
 												/* @__PURE__ */ (0, q.jsxs)("p", { children: [
 													e.provenance,
@@ -15724,7 +15726,7 @@ function bp({ evidence: e }) {
 						}), i ? "Live · active run lease" : e.provenance]
 					}),
 					/* @__PURE__ */ (0, q.jsx)("h3", { children: c }),
-					/* @__PURE__ */ (0, q.jsx)("p", { children: i ? "A run lease is active. This snapshot includes recorded execution evidence." : "Current runtime health hasn’t been verified." })
+					/* @__PURE__ */ (0, q.jsx)("p", { children: i ? "A run lease is active. This snapshot includes recorded execution evidence." : e.provenance === "Simulated" ? "Synthetic fixture evidence; no live deployment health claim." : "Current runtime health hasn’t been verified." })
 				]
 			}),
 			/* @__PURE__ */ (0, q.jsx)(X.div, {
@@ -15819,8 +15821,8 @@ var xp = [
 		label: "Preview"
 	}
 ];
-function Sp({ allocation: e, go: t, href: n }) {
-	let [r, i] = (0, b.useState)("applied"), [a, o] = (0, b.useState)(e.applied?.weight ?? e.proposed?.weight ?? 25), s = Gf(), c = r === "preview" ? null : e[r], l = r === "preview" ? a : c?.weight, u = r === "applied" ? c ? "Verified read-back · historical" : "Applied allocation unavailable" : r === "proposed" ? c ? `Governance request · ${c.status}` : "No pending or approved proposal found" : "Simulated · local preview";
+function Sp({ allocation: e, synthetic: t, go: n, href: r }) {
+	let [i, a] = (0, b.useState)("applied"), [o, s] = (0, b.useState)(e.applied?.weight ?? e.proposed?.weight ?? 25), c = Gf(), l = i === "preview" ? null : e[i], u = i === "preview" ? o : l?.weight, d = i === "applied" ? l ? "Verified read-back · historical" : t ? "No verified rollout in this synthetic fixture" : "Applied allocation unavailable" : i === "proposed" ? l ? `Governance request · ${l.status}` : "No pending or approved proposal found" : "Simulated · local preview";
 	return /* @__PURE__ */ (0, q.jsxs)("section", {
 		className: "traffic-panel",
 		"aria-labelledby": "traffic-heading",
@@ -15841,39 +15843,39 @@ function Sp({ allocation: e, go: t, href: n }) {
 			/* @__PURE__ */ (0, q.jsx)(Zf, {
 				label: "Allocation evidence",
 				options: xp,
-				value: r,
-				onChange: i
+				value: i,
+				onChange: a
 			}),
 			/* @__PURE__ */ (0, q.jsx)("div", {
 				className: "traffic-values",
 				children: ["V1", "V2"].map((e) => /* @__PURE__ */ (0, q.jsxs)("div", { children: [/* @__PURE__ */ (0, q.jsx)("span", {
 					className: "micro",
 					children: e
-				}), /* @__PURE__ */ (0, q.jsx)("strong", { children: l === void 0 ? "—" : /* @__PURE__ */ (0, q.jsx)(Kf, {
-					value: e === "V1" ? 100 - l : l,
+				}), /* @__PURE__ */ (0, q.jsx)("strong", { children: u === void 0 ? "—" : /* @__PURE__ */ (0, q.jsx)(Kf, {
+					value: e === "V1" ? 100 - u : u,
 					unit: "percent"
 				}) })] }, e))
 			}),
 			/* @__PURE__ */ (0, q.jsx)("div", {
 				className: "traffic-track",
-				"data-known": l !== void 0,
+				"data-known": u !== void 0,
 				"aria-hidden": "true",
-				children: l !== void 0 && /* @__PURE__ */ (0, q.jsx)(X.div, {
+				children: u !== void 0 && /* @__PURE__ */ (0, q.jsx)(X.div, {
 					initial: !1,
-					animate: { width: `${l}%` },
-					transition: s ? Q.instant : Z.slider
+					animate: { width: `${u}%` },
+					transition: c ? Q.instant : Z.slider
 				})
 			}),
 			/* @__PURE__ */ (0, q.jsxs)("p", {
 				className: "allocation-label",
 				children: [/* @__PURE__ */ (0, q.jsx)("span", {
 					className: "status-mark",
-					"data-verified": r === "applied" && !!c
-				}), u]
+					"data-verified": i === "applied" && !!l
+				}), d]
 			}),
 			/* @__PURE__ */ (0, q.jsx)(J, {
 				initial: !1,
-				children: r === "preview" && /* @__PURE__ */ (0, q.jsx)(X.div, {
+				children: i === "preview" && /* @__PURE__ */ (0, q.jsx)(X.div, {
 					className: "traffic-preview",
 					initial: {
 						height: 0,
@@ -15887,12 +15889,12 @@ function Sp({ allocation: e, go: t, href: n }) {
 						height: 0,
 						opacity: 0
 					},
-					transition: s ? Q.instant : Q.reveal,
+					transition: c ? Q.instant : Q.reveal,
 					children: /* @__PURE__ */ (0, q.jsx)(Xf, {
 						label: "Preview V2 share",
-						value: a,
+						value: o,
 						unit: "%",
-						onChange: o
+						onChange: s
 					})
 				})
 			}),
@@ -15908,16 +15910,16 @@ function Sp({ allocation: e, go: t, href: n }) {
 						})] }),
 						/* @__PURE__ */ (0, q.jsxs)("div", { children: [/* @__PURE__ */ (0, q.jsx)("dt", { children: "Applied V2" }), /* @__PURE__ */ (0, q.jsx)("dd", { children: e.applied ? `${e.applied.weight}% · verified read-back` : "Unavailable" })] }),
 						/* @__PURE__ */ (0, q.jsxs)("div", { children: [/* @__PURE__ */ (0, q.jsx)("dt", { children: "Proposed V2" }), /* @__PURE__ */ (0, q.jsx)("dd", { children: e.proposed ? `${e.proposed.weight}% · ${e.proposed.status}` : "Unavailable" })] }),
-						c && /* @__PURE__ */ (0, q.jsxs)("div", { children: [/* @__PURE__ */ (0, q.jsx)("dt", { children: "Request" }), /* @__PURE__ */ (0, q.jsx)("dd", {
+						l && /* @__PURE__ */ (0, q.jsxs)("div", { children: [/* @__PURE__ */ (0, q.jsx)("dt", { children: "Request" }), /* @__PURE__ */ (0, q.jsx)("dd", {
 							className: "mono",
-							children: c.request
+							children: l.request
 						})] }),
-						c?.date && /* @__PURE__ */ (0, q.jsxs)("div", { children: [/* @__PURE__ */ (0, q.jsx)("dt", { children: "Recorded at" }), /* @__PURE__ */ (0, q.jsx)("dd", { children: vp(c.date) })] })
+						l?.date && /* @__PURE__ */ (0, q.jsxs)("div", { children: [/* @__PURE__ */ (0, q.jsx)("dt", { children: "Recorded at" }), /* @__PURE__ */ (0, q.jsx)("dd", { children: vp(l.date) })] })
 					]
 				}), /* @__PURE__ */ (0, q.jsx)(dp, {
 					page: "approvals",
-					go: t,
-					href: n,
+					go: n,
+					href: r,
 					children: "Open rollout approvals"
 				})]
 			})
@@ -16103,7 +16105,7 @@ function Dp({ provider: e, label: t, onChange: n }) {
 function Op({ arms: e, data: t, provider: n }) {
 	return n === "offline" ? /* @__PURE__ */ (0, q.jsx)("p", {
 		className: "work-hint",
-		children: "FakeLLM uses scripted fixtures. External inference calls are disabled in this mode."
+		children: t.publicDemo ? "Offline execution is view-only in this public demo. Inspect the recorded synthetic traces." : "FakeLLM uses scripted fixtures. External inference calls are disabled in this mode."
 	}) : /* @__PURE__ */ (0, q.jsxs)("div", {
 		className: "work-estimate",
 		children: [
@@ -16120,7 +16122,7 @@ function Op({ arms: e, data: t, provider: n }) {
 			/* @__PURE__ */ (0, q.jsx)("p", { children: t.headroom ? `Tracked headroom · ${t.headroom.tokens.toLocaleString()} tokens · ${t.headroom.requests.toLocaleString()} requests` : "Tracked headroom unavailable" }),
 			!t.ready && /* @__PURE__ */ (0, q.jsx)("p", {
 				className: "work-warning",
-				children: "Configure the live inference provider to start."
+				children: t.publicDemo ? "Live inference is disabled in the public evidence demo. Recorded traces remain available for inspection." : "Configure the live inference provider to start."
 			})
 		]
 	});
@@ -16632,7 +16634,7 @@ var Vp = [
 	}
 ];
 function Hp({ data: e, business: t, go: n, href: r, send: i, pending: a, ambience: o, setAmbience: s }) {
-	let c = e.catalog ?? [], [l, u] = (0, b.useState)(e.current?.provider ?? e.preferredProvider ?? "live"), [d, f] = (0, b.useState)(e.result?.mode ?? "v2"), [p, m] = (0, b.useState)(c[0]?.id ?? ""), [h, g] = (0, b.useState)(""), _ = e.current?.provider === l ? e.current : null, v = _ || !e.current && l === "offline" ? e.result : null, y = v?.mode ?? d, x = e.runs.filter((e) => e.provider === l), S = _?.status === "running" && !_.active, C = a || l === "live" && !e.ready, w = l === "offline" ? "Offline replay" : e.liveLabel ?? "Live inference";
+	let c = e.catalog ?? [], [l, u] = (0, b.useState)(e.current?.provider ?? e.preferredProvider ?? "live"), [d, f] = (0, b.useState)(e.result?.mode ?? "v2"), [p, m] = (0, b.useState)(c[0]?.id ?? ""), [h, g] = (0, b.useState)(""), _ = e.current?.provider === l ? e.current : null, v = _ || !e.current && l === "offline" ? e.result : null, y = v?.mode ?? d, x = e.runs.filter((e) => e.provider === l), S = _?.status === "running" && !_.active, C = a || e.publicDemo || l === "live" && !e.ready, w = l === "offline" ? "Offline replay" : e.liveLabel ?? "Live inference";
 	return /* @__PURE__ */ (0, q.jsxs)("div", {
 		className: "workspace playground",
 		"data-immersive": o,
@@ -16817,7 +16819,7 @@ var Up = [
 	20
 ];
 function Wp({ data: e, business: t, go: n, href: r, send: i, pending: a }) {
-	let o = e.catalog ?? [], [s, c] = (0, b.useState)(!1), [l, u] = (0, b.useState)(1), [d, f] = (0, b.useState)(() => o.slice(0, 1).map(({ id: e }) => e)), [p, m] = (0, b.useState)(e.current?.provider ?? e.preferredProvider ?? "live"), [h, g] = (0, b.useState)(null), _ = e.current?.provider === p ? e.current : null, v = _ ? e.result : null, y = e.runs.filter((e) => e.provider === p), x = _?.scope === "current" && _.status === "running" && !_.active, S = x ? Math.max(0, _.planned - _.done) : d.length * 2, C = a || e.queued || e.current?.active || !(!_ || x) || p === "live" && !e.ready || !_ && d.length !== l, w = x ? "Resume benchmark" : "Start benchmark", ee = (e) => i({
+	let o = e.catalog ?? [], [s, c] = (0, b.useState)(!1), [l, u] = (0, b.useState)(1), [d, f] = (0, b.useState)(() => o.slice(0, 1).map(({ id: e }) => e)), [p, m] = (0, b.useState)(e.current?.provider ?? e.preferredProvider ?? "live"), [h, g] = (0, b.useState)(null), _ = e.current?.provider === p ? e.current : null, v = _ ? e.result : null, y = e.runs.filter((e) => e.provider === p), x = _?.scope === "current" && _.status === "running" && !_.active, S = x ? Math.max(0, _.planned - _.done) : d.length * 2, C = a || e.publicDemo || e.queued || e.current?.active || !(!_ || x) || p === "live" && !e.ready || !_ && d.length !== l, w = x ? "Resume benchmark" : "Start benchmark", ee = (e) => i({
 		operation: x ? "resume" : "start",
 		run: _?.id,
 		provider: p,
@@ -17783,7 +17785,7 @@ function Qp({ data: e, business: t, go: n, href: r, dispatch: i, pending: a, set
 							label: "Take draft to approvals",
 							prompt: `Prepare V1 ${100 - s}% / V2 ${s}% for the Python approval form. No remote configuration changes here.`,
 							confirmLabel: "Prepare draft",
-							disabled: a || !e.weights.includes(s),
+							disabled: a || e.publicDemo || !e.weights.includes(s),
 							onConfirm: () => i({
 								operation: "stage_rollout",
 								weight: s
@@ -17849,7 +17851,7 @@ function Qp({ data: e, business: t, go: n, href: r, dispatch: i, pending: a, set
 						}),
 						!e.providerReady && /* @__PURE__ */ (0, q.jsx)("p", {
 							className: "control-warning",
-							children: "The live provider is not configured."
+							children: e.publicDemo ? "Live canary execution is disabled in the public evidence demo." : "The live provider is not configured."
 						}),
 						/* @__PURE__ */ (0, q.jsx)(tp, {
 							label: d ? "Resume canary" : "Start canary",

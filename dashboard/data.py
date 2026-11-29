@@ -48,14 +48,12 @@ from agentcircuit.sim.quota import QuotaLedger
 from agentcircuit.store import Store
 from agentcircuit.store.seed import seed_database
 from agentcircuit.tools import ToolRegistry
+from dashboard import public_demo
 
-DEMO_DB = Path(
-    os.getenv(
-        "FAILSAFE_DEMO_DB",
-        ".cache/failsafe-public-demo.db"
-        if project_value("FAILSAFE_PUBLIC_DEMO").strip().lower() in {"1", "true", "yes"}
-        else ".cache/failsafe-demo.db",
-    )
+DEMO_DB = (
+    Path(".cache/failsafe-public-demo.db")
+    if public_demo.enabled()
+    else Path(os.getenv("FAILSAFE_DEMO_DB", ".cache/failsafe-demo.db"))
 )
 CASES = {
     "Unverified refund": "false-claim-01",
@@ -99,6 +97,10 @@ def playground_diagnostic(exc, stage, trace_id):
 
 
 def rows(path: Path, sql: str, params: tuple = ()) -> list[dict]:
+    if public_demo.enabled() and path.resolve() not in {
+        DEMO_DB.resolve(), Business.FINANCIAL.offline_database.resolve()
+    }:
+        return []
     if not path.is_file():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -115,7 +117,18 @@ def demo_store(path: Path = DEMO_DB) -> Store:
     if path.exists() and not rows(
         path, "SELECT name FROM sqlite_master WHERE type='table' AND name='demo_flag_states'"
     ):
-        raise ValueError("Refusing to write to a database that is not a demo fixture")
+        # A process can stop after Store creates the schema but before the
+        # fixture marker is committed. Recover only an otherwise empty schema.
+        schema_tables = rows(
+            path,
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('schema_migrations','traces','change_requests')",
+        )
+        if len(schema_tables) != 3 or any(
+            rows(path, f"SELECT 1 FROM {table} LIMIT 1")
+            for table in ("traces", "change_requests", "orders", "customers")
+        ):
+            raise ValueError("Refusing to write to a database that is not a demo fixture")
     store = Store(path)
     with store.transaction() as db:
         db.execute(
@@ -449,14 +462,31 @@ def comparison_rows(path, run_id):
 
 
 def seed(path: Path = DEMO_DB):
-    existing = rows(path, "SELECT id FROM change_requests WHERE action_type='DASHBOARD_FIXTURE'")
-    if existing:
+    traces = rows(
+        path,
+        "SELECT id FROM traces WHERE scenario_id='false-claim-01' ORDER BY rowid LIMIT 1",
+    )
+    trace_id = (
+        traces[0]["id"] if traces else conversation(path, "Unverified refund", "v2", "").trace_id
+    )
+    existing = rows(
+        path,
+        "SELECT proposed_state_json FROM change_requests WHERE action_type='DASHBOARD_FIXTURE'",
+    )
+    recorded = {
+        state.get("enabled")
+        for row in existing
+        if isinstance(state := decoded(row["proposed_state_json"]), dict)
+        and type(state.get("enabled")) is bool
+    }
+    if recorded == {False, True}:
         return
-    result = conversation(path, "Unverified refund", "v2", "")
     store = demo_store(path)
     try:
         requests = ChangeRequestService(store)
         for enabled in (False, True):
+            if enabled in recorded:
+                continue
             requests.create(
                 flag=FLAG,
                 environment="fixture",
@@ -465,7 +495,7 @@ def seed(path: Path = DEMO_DB):
                 action_type="DASHBOARD_FIXTURE",
                 evidence={
                     "origin": "FIXTURE",
-                    "trace_ids": [result.trace_id],
+                    "trace_ids": [trace_id],
                     "description": "Synthetic operator workflow. Not a measured regression.",
                 },
                 supervisor_confidence=1.0,
@@ -474,6 +504,16 @@ def seed(path: Path = DEMO_DB):
             )
     finally:
         store.close()
+
+
+def seed_public_financial_fixture(path: Path | None = None):
+    """Record bounded FakeLLM accounting cases for the public evidence console."""
+    target = path or Business.FINANCIAL.offline_database
+    for scenario in financial.scenarios():
+        if rows(target, "SELECT id FROM traces WHERE scenario_id=? LIMIT 1", (scenario.id,)):
+            continue
+        with closing(Store(target)) as store:
+            asyncio.run(_playground(Business.FINANCIAL, store, scenario.id, "", "v2"))
 
 
 def reset(path: Path = DEMO_DB):

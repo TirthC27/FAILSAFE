@@ -7,7 +7,7 @@ from pathlib import Path
 import streamlit as st
 
 from agentcircuit.governance.ledger import Ledger
-from dashboard import data, overview, views, workspace
+from dashboard import data, overview, public_demo, views, workspace
 
 PAGES = {"traces", "ledger", "runaway", "impact"}
 SAFE_ARGUMENTS = {"amount", "limit", "max_calls", "status"}
@@ -31,6 +31,8 @@ def _redact(value):
 
 def _trace_sources(business):
     sources = overview.sources(business)
+    if public_demo.enabled():
+        return sources
     sources.append(overview.Source("comparison", "Benchmark and Playground comparisons",
                                    views.benchmark_database(business), True))
     if business == views.Business.ECOMMERCE:

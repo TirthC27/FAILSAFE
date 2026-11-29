@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from agentcircuit.sim.canary import GOVERNANCE_DB, WEIGHTS, Business, applied_rollout
-from dashboard import data, views
+from dashboard import data, public_demo, views
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,14 @@ class Source:
 
 
 def sources(business):
+    if public_demo.enabled():
+        return (
+            [Source("fixture", "Synthetic support fixture", data.DEMO_DB, True)]
+            if business == Business.ECOMMERCE
+            else [
+                Source("offline", "Synthetic accounting fixture", business.offline_database, True)
+            ]
+        )
     shared = [
         Source("canary", "Canary records", business.database),
         Source("offline", "Offline business replay", business.offline_database, True),
@@ -52,6 +60,8 @@ def count(source, table):
 
 
 def allocation(business):
+    if public_demo.enabled():
+        return {"applied": None, "proposed": None, "flag": business.flag}
     try:
         applied = applied_rollout(GOVERNANCE_DB, business)
     except (sqlite3.Error, ValueError, TypeError, AttributeError):

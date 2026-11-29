@@ -22,7 +22,7 @@ export function Benchmark({ data, business, go, href, send, pending }: Workspace
   const runs = data.runs.filter((run) => run.provider === provider);
   const resume = current?.scope === "current" && current.status === "running" && !current.active;
   const remaining = resume ? Math.max(0, current.planned - current.done) : cases.length * 2;
-  const disabled = pending || data.queued || data.current?.active || Boolean(current && !resume) ||
+  const disabled = pending || data.publicDemo || data.queued || data.current?.active || Boolean(current && !resume) ||
     (provider === "live" && !data.ready) || (!current && cases.length !== count);
   const label = resume ? "Resume benchmark" : "Start benchmark";
   const launch = (confirmed: boolean) => send({

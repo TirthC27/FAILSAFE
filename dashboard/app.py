@@ -18,6 +18,7 @@ COMPONENT_KEY = "failsafe_console"
 def prepare_public_fixture():
     """Create the labeled synthetic fixture once per public server process."""
     data.seed(data.DEMO_DB)
+    data.seed_public_financial_fixture()
     return True
 
 

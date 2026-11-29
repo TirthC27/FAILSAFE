@@ -44,6 +44,7 @@ export type Outcome = {
 export type Rollout = { request: string; weight: number; status: string; date: string | null };
 export type WorkspaceData = {
   kind: Page; ack: string | null; notice: string | null; selected: string | null; runs: Run[];
+  publicDemo?: boolean;
   current: Run | null; result?: Result | null; queued?: boolean; preferredProvider?: Provider;
   catalog?: { id: string; label: string }[]; liveLabel?: string; ready?: boolean; tokensPerArm?: number;
   headroom?: { tokens: number; requests: number } | null;

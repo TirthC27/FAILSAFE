@@ -42,6 +42,8 @@ class Business(StrEnum):
 
     @property
     def offline_database(self):
+        if project_value("FAILSAFE_PUBLIC_DEMO").strip().lower() in {"1", "true", "yes"}:
+            return Path(f".cache/failsafe-public-offline-{self.value}.db")
         return Path(f".cache/failsafe-offline-{self.value}.db")
 
     @property

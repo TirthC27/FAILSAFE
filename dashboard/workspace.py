@@ -454,6 +454,7 @@ def snapshot(page, business):
         selected = next(iter(runs), None)
     response = {
         "kind": page,
+        "publicDemo": public_demo.enabled(),
         "ack": state.get("ack"),
         "notice": state.get("notice"),
         "selected": selected,

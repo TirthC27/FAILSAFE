@@ -76,7 +76,7 @@ function FlagWorkspace({ data, business, go, href, dispatch, pending, setLocalNo
       <AllocationView allocation={data.allocation} draft={draft} />
       <div className="control-draft-row"><div><PrecisionSlider label="Proposed V2 allocation" value={draft} onChange={setDraft} step={1} unit="%" />
         <p className="control-quiet">Approval supports {data.weights.join(", ")}% V2. Other positions are visual previews.</p></div>
-        <div className="control-draft-actions"><ConfirmationControl label="Take draft to approvals" prompt={`Prepare V1 ${100 - draft}% / V2 ${draft}% for the Python approval form. No remote configuration changes here.`} confirmLabel="Prepare draft" disabled={pending || !data.weights.includes(draft)} onConfirm={() => dispatch({ operation: "stage_rollout", weight: draft })} />
+        <div className="control-draft-actions"><ConfirmationControl label="Take draft to approvals" prompt={`Prepare V1 ${100 - draft}% / V2 ${draft}% for the Python approval form. No remote configuration changes here.`} confirmLabel="Prepare draft" disabled={pending || data.publicDemo || !data.weights.includes(draft)} onConfirm={() => dispatch({ operation: "stage_rollout", weight: draft })} />
           <a href={href("approvals")} onClick={event => follow(event, () => go("approvals"))}>Open approvals <ArrowRight size={14} /></a></div></div>
     </section>
     <section className="control-section"><div className="control-heading"><div><span className="micro">02 / Execution</span><h2>Canary run control</h2></div><span className="control-quiet">Simulated customers</span></div>
@@ -86,7 +86,9 @@ function FlagWorkspace({ data, business, go, href, dispatch, pending, setLocalNo
         <label className="control-check"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.currentTarget.checked)} /> I confirm this simulation fits the free allowance</label>
         <p className="control-quiet">{data.quota ? `Local estimate: ${data.quota.requests.toLocaleString()} requests and ${data.quota.tokens.toLocaleString()} tokens remain; approximately ${data.quota.plannedConversations} conversations.` : "No tracked quota observation is available."}</p>
         {!approved && <p className="control-warning">The verified allocation must match this draft and any saved checkpoint.</p>}
-        {!data.providerReady && <p className="control-warning">The live provider is not configured.</p>}
+        {!data.providerReady && <p className="control-warning">{data.publicDemo
+          ? "Live canary execution is disabled in the public evidence demo."
+          : "The live provider is not configured."}</p>}
         <ConfirmationControl label={resume ? "Resume canary" : "Start canary"} prompt={`Run ${resume ? "the saved checkpoint" : `${count} simulated customers`} at V2 ${draft}% using the configured provider and confirmed allowance?`} confirmLabel={resume ? "Resume" : "Start"} disabled={!executable} pending={pending} onConfirm={() => dispatch({ operation: "start_canary", weight: draft, count, resume: resume || null, confirmed })} />
         <a href={href("run_control")} onClick={event => follow(event, () => go("run_control"))}>Offline rehearsal and detailed outcomes <ArrowRight size={14} /></a>
       </div><div className="run-list"><h3>Recorded canary jobs</h3>{data.runs.length ? data.runs.map(run => <div className="run-entry" key={run.id}><div><strong>{run.id}</strong><small>{run.active ? "Worker active" : run.status} · {run.done}/{run.planned} completed · {run.provider}</small></div>{run.active && <ConfirmationControl label="Pause" prompt="Request pause after the current conversation completes?" confirmLabel="Request pause" pending={pending} onConfirm={() => dispatch({ operation: "pause_canary", run: run.id })} />}</div>) : <p className="control-quiet">No live canary runs are recorded.</p>}</div></div>

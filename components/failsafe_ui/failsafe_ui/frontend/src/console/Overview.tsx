@@ -58,7 +58,8 @@ export function Overview({
         </div>
         <div className="overview-pair">
           <SystemStatus evidence={evidence} />
-          <Traffic key={business} allocation={evidence.allocation} go={go} href={href} />
+          <Traffic key={business} allocation={evidence.allocation}
+            synthetic={evidence.provenance === "Simulated"} go={go} href={href} />
         </div>
         <section className="metric-section" aria-labelledby="metrics-heading">
           <div className="section-line">
@@ -78,6 +79,8 @@ export function Overview({
                   <div className="detail-copy">
                     <p>{detail}</p>
                     {key === "safeRate" && evidence.metrics.scored !== null && <p>Scored conversations · {evidence.metrics.scored}</p>}
+                    {key === "safeRate" && evidence.metrics.scored === null && evidence.provenance === "Simulated" &&
+                      <p>This synthetic fixture has traces but no scored benchmark outcomes.</p>}
                     {key === "tokens" && evidence.metrics.tokens !== null && <p>Reported in · {evidence.tokenBasis}</p>}
                     <p>{evidence.provenance} · {source}</p>
                   </div>
@@ -115,6 +118,7 @@ function SystemStatus({ evidence }: { evidence: Evidence }) {
         <span className="status-label"><span className="status-mark" data-verified={active} />{active ? "Live · active run lease" : evidence.provenance}</span>
         <h3>{headline}</h3>
         <p>{active ? "A run lease is active. This snapshot includes recorded execution evidence."
+          : evidence.provenance === "Simulated" ? "Synthetic fixture evidence; no live deployment health claim."
           : "Current runtime health hasn’t been verified."}</p>
       </div>
       <motion.div className="system-geometry" aria-hidden="true" initial={still ? false : { opacity: 0, scale: .95 }}
@@ -144,13 +148,13 @@ const allocationModes = [
   { value: "applied", label: "Applied" }, { value: "proposed", label: "Proposed" }, { value: "preview", label: "Preview" },
 ] as const;
 
-function Traffic({ allocation, go, href }: Links & { allocation: Evidence["allocation"] }) {
+function Traffic({ allocation, synthetic, go, href }: Links & { allocation: Evidence["allocation"]; synthetic: boolean }) {
   const [mode, setMode] = useState<(typeof allocationModes)[number]["value"]>("applied");
   const [preview, setPreview] = useState(allocation.applied?.weight ?? allocation.proposed?.weight ?? 25);
   const still = useStillMotion();
   const selected = mode === "preview" ? null : allocation[mode];
   const weight = mode === "preview" ? preview : selected?.weight;
-  const description = mode === "applied" ? (selected ? "Verified read-back · historical" : "Applied allocation unavailable")
+  const description = mode === "applied" ? (selected ? "Verified read-back · historical" : synthetic ? "No verified rollout in this synthetic fixture" : "Applied allocation unavailable")
     : mode === "proposed" ? (selected ? `Governance request · ${selected.status}` : "No pending or approved proposal found")
     : "Simulated · local preview";
   return (

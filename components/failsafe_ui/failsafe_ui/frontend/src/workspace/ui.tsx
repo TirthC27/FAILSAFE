@@ -41,12 +41,16 @@ export function ProviderInput({ provider, label, onChange }: { provider: Provide
 export function Estimate({
   arms, data, provider,
 }: { arms: number; data: WorkspaceData; provider: Provider }) {
-  if (provider === "offline") return <p className="work-hint">FakeLLM uses scripted fixtures. External inference calls are disabled in this mode.</p>;
+  if (provider === "offline") return <p className="work-hint">{data.publicDemo
+    ? "Offline execution is view-only in this public demo. Inspect the recorded synthetic traces."
+    : "FakeLLM uses scripted fixtures. External inference calls are disabled in this mode."}</p>;
   return <div className="work-estimate">
     <span className="micro">Live allowance estimate</span>
     <p><b>{(arms * (data.tokensPerArm ?? 0)).toLocaleString()}</b> tokens <b>{arms * 4}</b> requests</p>
     <p>{data.headroom ? `Tracked headroom · ${data.headroom.tokens.toLocaleString()} tokens · ${data.headroom.requests.toLocaleString()} requests` : "Tracked headroom unavailable"}</p>
-    {!data.ready && <p className="work-warning">Configure the live inference provider to start.</p>}
+    {!data.ready && <p className="work-warning">{data.publicDemo
+      ? "Live inference is disabled in the public evidence demo. Recorded traces remain available for inspection."
+      : "Configure the live inference provider to start."}</p>}
   </div>;
 }
 

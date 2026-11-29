@@ -20,7 +20,7 @@ async def test_playground_calls_configured_transport_without_canary_approval(
 ):
     observed = []
     settings = replace(Settings.from_env(read_only=True), flagsmith_environment_key="test-sdk")
-    monkeypatch.setattr(data, "groq_settings", lambda: settings)
+    monkeypatch.setattr(data, "live_settings", lambda: settings)
     monkeypatch.setattr(data, "QUOTA_DB", tmp_path / "quota.db")
     monkeypatch.setattr(data, "GOVERNANCE_DB", tmp_path / "absent-approval.db")
     monkeypatch.setattr(Business, "database", property(lambda entry: tmp_path / f"{entry}.db"))
@@ -45,7 +45,7 @@ async def test_playground_calls_configured_transport_without_canary_approval(
         telemetry = {"requests_attempted": 1}
 
         def __init__(self, *args, **kwargs):
-            assert kwargs["safe_groq"]
+            assert kwargs["bounded_live"]
 
         async def complete(self, messages, tools, *, model):
             assert model == GROQ_MODEL

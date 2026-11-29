@@ -12,6 +12,6 @@ export type Request = { id: string; scope: string; flag: string; action: string;
   current: Record<string, unknown>; proposed: Record<string, unknown>; evidence: Record<string, unknown>;
   grounded: boolean; date: string };
 export type ControlData = { kind: "flags"; ack: string | null; notice: string | null; allocation: Allocation;
-  flags: Flag[]; runs: Run[]; quota: Quota; providerReady: boolean; weights: number[]; flag: string; sdkConfigured: boolean } |
+  flags: Flag[]; runs: Run[]; quota: Quota; providerReady: boolean; publicDemo?: boolean; weights: number[]; flag: string; sdkConfigured: boolean } |
   { kind: "supervisor"; ack: string | null; notice: string | null; allocation: Allocation;
     analyses: Analysis[]; requests: Request[]; eligibleRuns: { id: string; source: string }[]; providerReady: boolean };

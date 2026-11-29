@@ -22,7 +22,7 @@ export function Playground({
   const selectedMode = result?.mode ?? mode;
   const runs = data.runs.filter((run) => run.provider === provider);
   const resume = current?.status === "running" && !current.active;
-  const disabled = pending || (provider === "live" && !data.ready);
+  const disabled = pending || data.publicDemo || (provider === "live" && !data.ready);
   const providerLabel = provider === "offline" ? "Offline replay" : data.liveLabel ?? "Live inference";
 
   return <div className="workspace playground" data-immersive={ambience}>

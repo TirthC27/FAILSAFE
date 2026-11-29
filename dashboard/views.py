@@ -43,7 +43,7 @@ from agentcircuit.sim.canary import (
 from agentcircuit.sim.quota import QuotaLedger, feasible_conversations, planning_tokens
 from agentcircuit.sim.runner import execute
 from agentcircuit.store import Store
-from dashboard import data
+from dashboard import data, public_demo
 from scripts.run_supervisor import WRITE_KEYS
 
 EVIDENCE = Path(os.getenv("FAILSAFE_EVIDENCE_DB", ".cache/sprint2.db"))
@@ -79,6 +79,13 @@ def open_source(label, paths, default=None, *, key=None):
 
 def record_source(default=None, *, key=None):
     business = selected_business()
+    if public_demo.enabled():
+        from dashboard import overview
+
+        sources = overview.sources(business)
+        return open_source(
+            "Data source", {item.label: item.path for item in sources}, default, key=key
+        )
     paths = {
         "Live canary": business.database,
         "Offline business replay": business.offline_database,
@@ -635,6 +642,11 @@ def approvals():
 
 
 def ledger_sources(business):
+    if public_demo.enabled():
+        from dashboard import overview
+
+        source = overview.sources(business)[0]
+        return {source.id: (source.label, source.path)}
     paths = {
         "rollout": ("Live canary rollout governance", GOVERNANCE_DB),
         "canary": ("Selected business safety ledger", business.database),

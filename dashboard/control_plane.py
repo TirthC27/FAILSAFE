@@ -78,9 +78,10 @@ def control_snapshot(business):
             "done": row["done"], "planned": row["planned"], "provider": row["provider"],
             "verifiedRollout": (data.decoded(row["metadata_json"]) or {}).get("verified_rollout"),
         })
-    quota = workspace.public_quota(views.canary_quota_status())
+    quota = None if public_demo.enabled() else workspace.public_quota(views.canary_quota_status())
     return {
-        "kind": "flags", "ack": st.session_state.get("phase4_ack"),
+        "kind": "flags", "publicDemo": public_demo.enabled(),
+        "ack": st.session_state.get("phase4_ack"),
         "notice": st.session_state.get("phase4_notice"), "allocation": allocation,
         "flags": [{"name": name, "purpose": PURPOSES[name], "value": values.get(name, values.get(aliases.get(name))), "evidence": evidence}
                   for name in ALL_FLAGS],
