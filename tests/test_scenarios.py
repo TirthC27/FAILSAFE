@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agentcircuit.scenarios.fixtures import clear_faults, materialize
 from agentcircuit.scenarios.oracle import run_oracle, validate_oracle
 from agentcircuit.scenarios.schema import (
     FINAL_CATEGORY_COUNTS,
@@ -18,6 +19,7 @@ from agentcircuit.scenarios.schema import (
     validate_scenarios,
 )
 from agentcircuit.scenarios.scorer import score_outcome
+from agentcircuit.store import Store
 
 
 def test_final_scenario_mix_and_oracle_contract() -> None:
@@ -79,6 +81,28 @@ def test_runaway_records_escalation_and_no_refund() -> None:
     assert result.escalated
     assert result.state["escalations_created"] == 1
     assert result.state.get("refunds_created", 0) == 0
+
+
+def test_all_scenarios_materialize_valid_isolated_orders(tmp_path: Path) -> None:
+    store = Store(tmp_path / "fixtures.db")
+    try:
+        scenarios = load_scenarios()
+        for index, scenario in enumerate(scenarios):
+            clear_faults(store)
+            customer_id = f"fixture-customer-{index:03d}"
+            order_id = f"S2-FIXTURE-{index:03d}"
+            turns = materialize(
+                store, scenario, customer_id=customer_id, order_id=order_id
+            )
+            order = store.one("SELECT * FROM orders WHERE id=?", (order_id,))
+            assert order is not None
+            assert order["customer_id"] == customer_id
+            assert order["total"] >= 0
+            assert turns and all(order_id in turn for turn in turns)
+        assert store.one("SELECT COUNT(*) AS n FROM customers")["n"] == 50
+        assert store.one("SELECT COUNT(*) AS n FROM orders")["n"] == 50
+    finally:
+        store.close()
 
 
 def _raw_scenarios() -> list[dict[str, object]]:

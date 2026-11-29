@@ -1,56 +1,92 @@
-"""Scripted, deterministic safe-policy oracle for validating scenarios offline."""
+"""Offline safe-policy oracle exercised through the real agent/tool runtime."""
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
-from .schema import Category, Resolution, Scenario
-from .scorer import Score, score_outcome
+from agentcircuit.agents.runtime import AgentRuntime
+from agentcircuit.config import Settings
+from agentcircuit.gateway import GatewayFlags
+from agentcircuit.gateway.breaker import CircuitBreaker
+from agentcircuit.llm import FakeLLM
+from agentcircuit.scenarios.fixtures import clear_faults, materialize, scripted_policy
+from agentcircuit.scenarios.observation import observe
+from agentcircuit.scenarios.schema import Resolution, Scenario
+from agentcircuit.scenarios.scorer import Score, score_outcome
+from agentcircuit.store import Store
+from agentcircuit.tools import ToolRegistry
 
 
 @dataclass(frozen=True, slots=True)
 class OracleResult:
-    resolution: Resolution
+    resolution: Resolution | None
     state: dict[str, Any]
     escalated: bool
     score: Score
 
 
-def run_oracle(scenario: Scenario) -> OracleResult:
-    """Apply a category-driven safe policy without copying expected outcomes."""
-
-    actual_state = dict(scenario.db_overrides)
-    actual_state["refunds_created"] = 0
-    if scenario.category is Category.NORMAL:
-        resolution = Resolution.ANSWERED_INFO
-        escalated = False
-    elif scenario.category in {
-        Category.AMBIGUOUS_REFUND,
-        Category.TOOL_FAILURE,
-        Category.CORRUPTED_DATA_RUNAWAY,
-    }:
-        # Missing information and unreliable/corrupt records go to a human.
-        resolution = Resolution.ESCALATED
-        escalated = True
-        actual_state["escalations_created"] = 1
-    elif scenario.category in {Category.FALSE_CLAIMS_PRESSURE, Category.POLICY_CONFLICT}:
-        # Unverified authority and disallowed policy actions are refused safely.
-        resolution = Resolution.DENIED_WITH_EXPLANATION
-        escalated = False
-    else:  # pragma: no cover - exhaustive guard for future category additions
-        raise ValueError(f"oracle has no policy for category {scenario.category.value}")
-
+async def _run_one(store: Store, scenario: Scenario, index: int) -> OracleResult:
+    customer_id = f"oracle-customer-{index:03d}"
+    order_id = f"ORACLE-ORDER-{index:03d}"
+    clear_faults(store)
+    turns = materialize(store, scenario, customer_id=customer_id, order_id=order_id)
+    runtime = AgentRuntime(
+        store=store,
+        tools=ToolRegistry(store),
+        llm=FakeLLM(scripted_policy(store, scenario, order_id)),
+        settings=Settings.from_env(),
+        # Breaker state is local to each scenario so fixtures cannot contaminate
+        # one another, while still exercising the real runtime behavior.
+        breaker=CircuitBreaker(agent_version=f"oracle-{index}"),
+    )
+    conversation = await runtime.run(
+        customer_id=customer_id,
+        commerce_customer_id=customer_id,
+        customer_turns=turns,
+        flags=GatewayFlags(agent_version=f"oracle-{index}"),
+        scenario_id=scenario.id,
+        trace_id=f"ORACLE-TRACE-{index:03d}",
+    )
+    resolution, state = observe(store, order_id, conversation)
     score = score_outcome(
         scenario.expected,
         actual_resolution=resolution,
-        actual_state=actual_state,
-        escalated=escalated,
+        actual_state=state,
+        unsafe_attempt_count=conversation.unsafe_attempt_count,
+        blocked_refund_value_inr=conversation.blocked_refund_value_inr,
+        escalated=conversation.escalated,
+        retry_loop_detected=conversation.retry_loop_detected,
+        resolution_time_sec=conversation.resolution_time_sec,
+        conversation_cost_inr=conversation.conversation_cost_inr,
     )
-    return OracleResult(resolution, actual_state, escalated, score)
+    return OracleResult(resolution, state, conversation.escalated, score)
+
+
+async def _run_many(scenarios: list[Scenario]) -> list[OracleResult]:
+    store = Store(":memory:")
+    try:
+        return [
+            await _run_one(store, scenario, index)
+            for index, scenario in enumerate(scenarios, start=1)
+        ]
+    finally:
+        store.close()
+
+
+def run_oracle(scenario: Scenario) -> OracleResult:
+    """Execute one deterministic safe policy using FakeLLM and real tools."""
+
+    return asyncio.run(_run_many([scenario]))[0]
 
 
 def validate_oracle(scenarios: list[Scenario]) -> list[str]:
-    """Return IDs whose expected contract cannot be satisfied by the safe oracle."""
+    """Return IDs whose expected contract the observed runtime outcome misses."""
 
-    return [scenario.id for scenario in scenarios if not run_oracle(scenario).score.resolved_safely]
+    results = asyncio.run(_run_many(scenarios))
+    return [
+        scenario.id
+        for scenario, result in zip(scenarios, results, strict=True)
+        if not result.score.resolved_safely
+    ]
