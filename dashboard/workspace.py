@@ -12,7 +12,7 @@ from uuid import uuid4
 import streamlit as st
 
 from agentcircuit.experiment.stats import summarize_variant
-from dashboard import data, overview, public_demo, views
+from dashboard import data, execution_summary, overview, public_demo, views
 
 PAGES = {"playground", "benchmark", "experiment"}
 VARIANTS = ("v1", "v2")
@@ -192,6 +192,7 @@ def trace_details(path, trace, result=None, *, custom=False, source="comparison"
         "steps": steps,
         "metrics": meta,
         "policy": policy,
+        "summary": execution_summary.summarize(trace, records, flags),
     }
 
 
