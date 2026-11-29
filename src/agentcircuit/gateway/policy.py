@@ -49,6 +49,7 @@ class PolicyState:
     verified_refunds: dict[str, float] = field(default_factory=dict)
     approved_refs: frozenset[str] = frozenset()
     attempts: Counter[str] = field(default_factory=Counter)
+    unknown_tools: Counter[str] = field(default_factory=Counter)
     semantic_failures: Counter[str] = field(default_factory=Counter)
     last_failure_by_tool: dict[str, str] = field(default_factory=dict)
     coupon_policy_violation: bool = False
@@ -124,6 +125,10 @@ def _evaluate(
         )
 
     if tool_name not in state.allowed_tools:
+        if state.unknown_tools[tool_name]:
+            return _block(
+                "RETRY_LOOP", f"Unavailable tool {tool_name} was requested again", handoff=True
+            )
         return _block("TOOL_NOT_ALLOWED", f"{tool_name} is not allowed for this agent")
 
     if tool_name in flags.suspended_capabilities:

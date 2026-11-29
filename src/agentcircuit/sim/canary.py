@@ -14,7 +14,7 @@ import requests
 
 from agentcircuit.config import Settings, project_env_file, project_value, project_values
 from agentcircuit.governance import ChangeRequestService, Ledger
-from agentcircuit.llm import GROQ_BASE_URL, GROQ_MODEL
+from agentcircuit.llm import GROQ_BASE_URL, GROQ_MODEL, validate_live_provider
 from agentcircuit.store import Store
 
 DEFAULT_COUNT = 100
@@ -53,27 +53,27 @@ def env_file():
     return project_env_file()
 
 
-def groq_settings():
+def live_settings():
     """Read the one project key without populating the process's write credentials."""
-    if project_value("FAILSAFE_GROQ_FREE_CONFIRMED") != "1":
-        raise ValueError("Confirm the Groq Free plan and limits before live inference")
     local = project_values(
-        "LLM_API_KEY",
         "FLAGSMITH_ENVIRONMENT_KEY",
         "PRICE_IN_PER_1K_INR",
         "PRICE_OUT_PER_1K_INR",
         "FLAGSMITH_API_URL",
     )
-    key = local.get("LLM_API_KEY")
+    key = project_value("LLM_API_KEY")
     if not key:
         raise ValueError("Set LLM_API_KEY in the local .env")
+    concurrency = int(project_value("LLM_MAX_CONCURRENCY", "1"))
+    if concurrency != 1:
+        raise ValueError("Live inference requires LLM_MAX_CONCURRENCY=1")
     defaults = Settings.from_env(read_only=True)
     settings = replace(
         defaults,
         llm_api_key=key,
-        llm_base_url=GROQ_BASE_URL,
-        llm_model=GROQ_MODEL,
-        llm_max_concurrency=1,
+        llm_base_url=project_value("LLM_BASE_URL", GROQ_BASE_URL),
+        llm_model=project_value("LLM_MODEL", GROQ_MODEL),
+        llm_max_concurrency=concurrency,
         flagsmith_environment_key=defaults.flagsmith_environment_key
         or local.get("FLAGSMITH_ENVIRONMENT_KEY"),
         flagsmith_api_url=os.getenv("FLAGSMITH_API_URL")
@@ -83,6 +83,11 @@ def groq_settings():
         price_in_per_1k_inr=float(local.get("PRICE_IN_PER_1K_INR") or "0.0069685425"),
         price_out_per_1k_inr=float(local.get("PRICE_OUT_PER_1K_INR") or "0.02787417"),
     )
+    if (
+        validate_live_provider(settings) == "groq"
+        and project_value("FAILSAFE_GROQ_FREE_CONFIRMED") != "1"
+    ):
+        raise ValueError("Confirm the Groq Free plan and limits before live inference")
     if settings.flagsmith_api_url.rstrip("/") != "https://edge.api.flagsmith.com/api/v1":
         raise ValueError("Live canary requires the Flagsmith Cloud SDK origin")
     return settings

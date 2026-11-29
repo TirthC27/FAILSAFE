@@ -34,6 +34,7 @@ from agentcircuit.llm import (
     LLMRequestBudgetExceeded,
     OpenAICompatibleLLM,
     inference_failure,
+    live_provider,
 )
 from agentcircuit.scenarios import Scenario, load_scenarios, score_outcome
 from agentcircuit.scenarios.fixtures import clear_faults, materialize, scripted_policy
@@ -53,7 +54,7 @@ from agentcircuit.sim.canary import (
     QUOTA_DB,
     Business,
     applied_rollout,
-    groq_settings,
+    live_settings,
     require_rollout,
     validate_settings,
     verify_sdk_allocation,
@@ -160,9 +161,11 @@ def _plan(args: argparse.Namespace, cases: list[Scenario], run_id: str) -> list[
     return plan
 
 
-def _open_run(store: Store, args: argparse.Namespace, cases: list[Scenario]) -> dict[str, Any]:
-    provider = "groq" if args.live else "fake"
-    model = GROQ_MODEL if args.live else "FakeLLM"
+def _open_run(
+    store: Store, args: argparse.Namespace, cases: list[Scenario], settings: Settings
+) -> dict[str, Any]:
+    provider = live_provider(settings.llm_base_url) if args.live else "fake"
+    model = (settings.llm_model or GROQ_MODEL) if args.live else "FakeLLM"
     canary = args.mode == "canary"
     paired = args.mode == "benchmark"
     manifest = _manifest(canary=canary)
@@ -421,12 +424,12 @@ def _preflight(args: argparse.Namespace, settings: Settings, store: Store) -> No
         if args.experiment_id is not None:
             raise ValueError("Offline execution cannot attach to a remote experiment")
         return
-    if (
-        settings.llm_base_url.rstrip("/") != GROQ_BASE_URL
-        or settings.llm_model != GROQ_MODEL
-        or settings.llm_max_concurrency != 1
+    if settings.llm_max_concurrency != 1:
+        raise ValueError("Live inference requires concurrency 1")
+    if args.mode in {"rehearsal", "experiment"} and (
+        settings.llm_base_url.rstrip("/") != GROQ_BASE_URL or settings.llm_model != GROQ_MODEL
     ):
-        raise ValueError("Live Sprint 2 requires the fixed Groq model and concurrency 1")
+        raise ValueError("The original Sprint 2 experiments require their fixed Groq model")
     if args.mode == "benchmark":
         if args.experiment_id is not None:
             raise ValueError("A paired benchmark cannot send Flagsmith events")
@@ -458,7 +461,8 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
         args.business = Business(args.business)
         args.rollout_id = None
     accounting = (canary or paired) and args.business == Business.FINANCIAL
-    settings = groq_settings() if args.live else Settings.from_env(read_only=True)
+    settings = live_settings() if args.live else Settings.from_env(read_only=True)
+    provider_name = live_provider(settings.llm_base_url)
     args.database.parent.mkdir(parents=True, exist_ok=True)
     if not paired:
         seed_database(args.database)
@@ -490,6 +494,7 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
         if args.live:
             quota = QuotaLedger(
                 args.quota_ledger,
+                provider=provider_name,
                 reserve_requests=BATCH_RESERVE_REQUESTS if canary or paired else 0,
                 reserve_tokens=BATCH_RESERVE_TOKENS if canary or paired else 0,
             )
@@ -498,14 +503,14 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
             provider = OpenAICompatibleLLM(
                 settings,
                 use_cache=False,
-                safe_groq=True,
+                bounded_live=True,
                 max_requests=800,
                 max_total_tokens=160_000,
                 quota=quota,
             )
             if args.mode != "benchmark":
                 service = FlagsmithService(settings)
-        meta = _open_run(store, args, cases)
+        meta = _open_run(store, args, cases, settings)
         run_options = json.loads(meta["metadata_json"])
         run_id = meta["run_id"]
         _lease(store, run_id, token)
@@ -550,6 +555,7 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
                 and feasible_conversations(
                     int(allowance["requests_remaining_local"]),
                     int(allowance["tokens_remaining_local"]),
+                    provider=provider_name,
                 )
                 < 1
             ):
@@ -662,8 +668,17 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
                             flag_service=service,
                             flag_identity=identity if service else None,
                             retain_assignment=bool(service),
-                            model=GROQ_MODEL if canary and args.live else None,
+                            model=(
+                                settings.llm_model
+                                if args.live and (canary or provider_name == "100milionseek")
+                                else None
+                            ),
                             compact_prompt=canary or paired,
+                            require_order_id=(
+                                paired
+                                and run_options.get("purpose") == "playground"
+                                and bool(run_options.get("message"))
+                            ),
                         )
                     except Exception as exc:
                         if (
@@ -704,7 +719,7 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
                     score,
                     task_correct=False,
                     resolved_safely=False,
-                    failures=(*score.failures, "Groq rejected an invalid tool generation"),
+                    failures=(*score.failures, "Provider rejected an invalid tool generation"),
                 )
             payload = None
             if enrolled and assignment is not None:
@@ -785,7 +800,7 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
             "assignments": dict(Counter({group["variant"]: group["n"] for group in done})),
             "delivery_confirmed": delivered["n"] if delivered else 0,
             "pause": pause,
-            "groq": provider.telemetry if provider else None,
+            provider_name: provider.telemetry if provider else None,
             "model_rejections_this_execution": model_rejections,
             "quota": quota.available() if quota else None,
         }

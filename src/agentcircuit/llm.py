@@ -10,7 +10,7 @@ import time
 from collections import deque
 from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Protocol
 
 from agentcircuit.config import ConfigurationError, Settings
@@ -18,6 +18,23 @@ from agentcircuit.config import ConfigurationError, Settings
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_MODEL = "openai/gpt-oss-20b"
 GROQ_MAX_COMPLETION_TOKENS = 256
+HMS_BASE_URL = "https://100milionseek.top/v1"
+HMS_MODEL = "deepseek-v4.1-flash-free"
+HMS_MAX_COMPLETION_TOKENS = 1024
+
+
+def live_provider(base_url: str) -> str:
+    return "100milionseek" if base_url.rstrip("/") == HMS_BASE_URL else "groq"
+
+
+def validate_live_provider(settings: Settings) -> str:
+    key, model = settings.require_llm()
+    base_url = settings.llm_base_url.rstrip("/")
+    if base_url == HMS_BASE_URL and model == HMS_MODEL and key.startswith("hms-"):
+        return "100milionseek"
+    if base_url == GROQ_BASE_URL and model == GROQ_MODEL and not key.startswith("hms-"):
+        return "groq"
+    raise ConfigurationError("Live inference requires a matching supported endpoint, model and key")
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,24 +93,24 @@ class LLMRequestBudgetExceeded(RuntimeError):
 def inference_failure(exc: Exception) -> str:
     """Report recovery steps without including a provider payload or request data."""
     if isinstance(exc, LLMRequestBudgetExceeded):
-        return "Groq allowance or another worker blocked this request. Check quota and resume."
+        return "Live allowance or another worker blocked this request. Check quota and resume."
     status = getattr(exc, "status_code", None)
     code = getattr(exc, "code", None)
     if status == 429:
-        return "Groq rate limit reached. Wait for the quota window to recover, then resume."
+        return "Provider rate limit reached. Wait for the quota window to recover, then resume."
     if status == 400 and code == "tool_use_failed":
-        return "Groq rejected generated tool arguments. No rejected tool call was executed."
+        return "Provider rejected generated tool arguments. No rejected tool call was executed."
     if status == 400:
-        return "Groq rejected the request. Check the model and tool contract before resuming."
+        return "Provider rejected the request. Check the model and tool contract before resuming."
     if status in {401, 403}:
-        return "Groq credentials or model access were rejected. Check local settings, then resume."
+        return "Provider access rejected. Check the local credentials and model, then resume."
     if type(status) is int and status >= 500:
-        return "Groq service failed. Wait for recovery, then resume the saved run."
+        return "Provider service failed. Wait for recovery, then resume the saved run."
     return "Inference stopped. Check provider connectivity and the saved trace before resuming."
 
 
 class OpenAICompatibleLLM:
-    """Async OpenAI client. `safe_groq=True` enables a bounded, opt-in Groq mode."""
+    """Async OpenAI client with bounded live execution for supported providers."""
 
     def __init__(
         self,
@@ -101,6 +118,7 @@ class OpenAICompatibleLLM:
         *,
         use_cache: bool = True,
         safe_groq: bool = False,
+        bounded_live: bool = False,
         max_requests: int = 100,
         max_total_tokens: int = 20_000,
         sleep: Any = asyncio.sleep,
@@ -110,19 +128,32 @@ class OpenAICompatibleLLM:
     ) -> None:
         from openai import AsyncOpenAI
 
+        bounded_live = (
+            bounded_live or safe_groq or settings.llm_base_url.rstrip("/") == HMS_BASE_URL
+        )
         if safe_groq:
-            if not settings.llm_api_key:
-                raise ConfigurationError("LLM_API_KEY is required for live Groq operations")
-            key, configured_model = settings.llm_api_key, GROQ_MODEL
-        else:
-            key, configured_model = settings.require_llm()
-        self._safe_groq = safe_groq
-        self._default_model = GROQ_MODEL if safe_groq else configured_model
-        self._base_url = GROQ_BASE_URL if safe_groq else settings.llm_base_url
-        self._client = AsyncOpenAI(api_key=key, base_url=self._base_url, max_retries=0)
-        self._semaphore = asyncio.Semaphore(1 if safe_groq else settings.llm_max_concurrency)
+            # Preserve explicit legacy Groq smoke callers, which pin the endpoint and model.
+            settings = replace(settings, llm_base_url=GROQ_BASE_URL, llm_model=GROQ_MODEL)
+        key, self._default_model = settings.require_llm()
+        self._provider = validate_live_provider(settings) if bounded_live else None
+        self._bounded_live = bounded_live
+        self._base_url = settings.llm_base_url
+        self._completion_limit = (
+            HMS_MAX_COMPLETION_TOKENS if self._provider == "100milionseek"
+            else GROQ_MAX_COMPLETION_TOKENS
+        )
+        client_options = {}
+        if self._provider == "100milionseek":
+            from openai import DefaultAsyncHttpxClient
+
+            client_options["http_client"] = DefaultAsyncHttpxClient(follow_redirects=False)
+            client_options["timeout"] = 45
+        self._client = AsyncOpenAI(
+            api_key=key, base_url=self._base_url, max_retries=0, **client_options
+        )
+        self._semaphore = asyncio.Semaphore(1 if bounded_live else settings.llm_max_concurrency)
         self._cache_dir = settings.cache_dir
-        self._use_cache = False if safe_groq else use_cache
+        self._use_cache = False if bounded_live else use_cache
         self._max_requests = max_requests
         self._max_total_tokens = max_total_tokens
         self._sleep, self._clock, self._rng = sleep, clock, rng
@@ -135,6 +166,10 @@ class OpenAICompatibleLLM:
         self._rate_headers: dict[str, str] = {}
         self._budget_lock = asyncio.Lock()
         self._quota = quota
+
+    @property
+    def _provider_title(self) -> str:
+        return "Groq" if self._provider == "groq" else "100milionseek"
 
     @property
     def telemetry(self) -> dict[str, Any]:
@@ -167,7 +202,7 @@ class OpenAICompatibleLLM:
         return max(1, (len(text) + 2) // 3)
 
     async def _reserve(self, estimate: int) -> None:
-        if not self._safe_groq:
+        if not self._bounded_live:
             return
         if estimate > 6_400:
             raise LLMRequestBudgetExceeded("single request exceeds the pacing window")
@@ -183,9 +218,11 @@ class OpenAICompatibleLLM:
                     self._request_count >= self._max_requests
                     or self._token_count + estimate > self._max_total_tokens
                 ):
-                    raise LLMRequestBudgetExceeded("configured total Groq budget reached")
+                    raise LLMRequestBudgetExceeded(
+                        f"configured total {self._provider_title} budget reached"
+                    )
                 if day_requests >= 800 or day_tokens + estimate > 160_000:
-                    raise LLMRequestBudgetExceeded("conservative Groq daily budget reached")
+                    raise LLMRequestBudgetExceeded("conservative live daily budget reached")
                 if len(minute) < 24 and sum(tokens for _, tokens in minute) + estimate <= 6_400:
                     self._request_count += 1
                     self._token_count += estimate
@@ -202,15 +239,19 @@ class OpenAICompatibleLLM:
         *,
         model: str | None = None,
     ) -> LLMResult:
-        if self._safe_groq and model is not None and model != self._default_model:
-            raise ValueError("Live acceptance requires the fixed Groq experiment model")
+        if self._bounded_live and model is not None and model != self._default_model:
+            raise ValueError(f"Live inference requires the fixed {self._provider_title} model")
         selected_model = model or self._default_model
         payload: dict[str, Any] = {
             "model": selected_model,
             "messages": list(messages),
             "tools": list(tools),
         }
-        if self._safe_groq:
+        if self._provider == "100milionseek":
+            payload["max_tokens"] = self._completion_limit
+            if not tools:
+                del payload["tools"]
+        elif self._bounded_live:
             payload.update(
                 max_completion_tokens=GROQ_MAX_COMPLETION_TOKENS,
                 reasoning_effort="low",
@@ -223,7 +264,7 @@ class OpenAICompatibleLLM:
             return LLMResult(**raw)
 
         estimate = self._estimate_tokens(messages, tools) + (
-            GROQ_MAX_COMPLETION_TOKENS if self._safe_groq else 0
+            self._completion_limit if self._bounded_live else 0
         )
         started = time.perf_counter()
         ticket = None
@@ -252,7 +293,7 @@ class OpenAICompatibleLLM:
                         observer = getattr(self._quota, "observe_headers", None)
                         if observer is not None and ticket is not None:
                             observer(ticket, response_headers)
-                    if not self._safe_groq:
+                    if not self._bounded_live:
                         if attempt == 0:
                             # Preserve the legacy client's original three-attempt behavior.
                             await self._sleep(0.5 * (2**attempt))
@@ -273,7 +314,7 @@ class OpenAICompatibleLLM:
         usage = response.usage
         if self._quota is not None and ticket is not None and usage is not None:
             self._quota.record(ticket, usage.prompt_tokens + usage.completion_tokens)
-        if self._safe_groq and usage is not None:
+        if self._bounded_live and usage is not None:
             self._input_tokens += usage.prompt_tokens
             self._output_tokens += usage.completion_tokens
         tool_calls = tuple(
@@ -294,13 +335,14 @@ class OpenAICompatibleLLM:
             response_headers=headers,
             request_id=getattr(response, "_request_id", None) or headers.get("x-request-id"),
         )
-        if self._safe_groq:
+        if self._bounded_live:
             self._successes += 1
             self._rate_headers = {
-                key: value for key, value in headers.items() if key.startswith("x-ratelimit-")
+                key: value for key, value in headers.items()
+                if key.startswith(("x-ratelimit-", "x-quota-"))
             }
             # Replace the conservative reservation with measured usage for rolling limits.
-            actual = result.input_tokens + GROQ_MAX_COMPLETION_TOKENS
+            actual = result.input_tokens + self._completion_limit
             async with self._budget_lock:
                 self._token_count += result.input_tokens + result.output_tokens - estimate
                 if self._history:

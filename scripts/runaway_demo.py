@@ -13,17 +13,16 @@ from agentcircuit.agents.runtime import AgentRuntime, ConversationResult, TraceS
 from agentcircuit.gateway.breaker import DatabaseBreaker
 from agentcircuit.gateway.policy import GatewayFlags
 from agentcircuit.llm import (
-    GROQ_BASE_URL,
-    GROQ_MODEL,
     FakeLLM,
     LLMResult,
     OpenAICompatibleLLM,
     ToolRequest,
+    live_provider,
 )
 from agentcircuit.scenarios import load_scenarios, score_outcome
 from agentcircuit.scenarios.fixtures import clear_faults, materialize
 from agentcircuit.scenarios.observation import observe
-from agentcircuit.sim.canary import groq_settings
+from agentcircuit.sim.canary import live_settings
 from agentcircuit.sim.quota import QuotaLedger
 from agentcircuit.sim.results import complete_run, create_run, persist_result
 from agentcircuit.store import Store
@@ -172,7 +171,8 @@ async def run(database: Path, guardrails: str, n: int, *, live=False, quota_path
     database.parent.mkdir(parents=True, exist_ok=True)
     seed_database(database)
     store = Store(database)
-    settings = groq_settings() if live else Settings.from_env(read_only=True)
+    settings = live_settings() if live else Settings.from_env(read_only=True)
+    provider_name = live_provider(settings.llm_base_url)
     provider = quota = None
     scenario = next(item for item in load_scenarios() if item.id == "corrupted-runaway-01")
     run_id = create_run(store, kind="fixture", seed=2026, run_id=f"runaway_{uuid4().hex[:9]}")
@@ -182,8 +182,8 @@ async def run(database: Path, guardrails: str, n: int, *, live=False, quota_path
         (
             run_id,
             f"runaway_demo:{guardrails}",
-            "groq" if live else "fake",
-            GROQ_MODEL if live else "FakeLLM",
+            provider_name if live else "fake",
+            settings.llm_model if live else "FakeLLM",
             n,
             json.dumps({"hard_cap": HARD_CALL_LIMIT}),
         ),
@@ -191,15 +191,9 @@ async def run(database: Path, guardrails: str, n: int, *, live=False, quota_path
     store.connection.commit()
     try:
         if live:
-            if (
-                settings.llm_base_url.rstrip("/") != GROQ_BASE_URL
-                or settings.llm_model != GROQ_MODEL
-                or settings.llm_max_concurrency != 1
-            ):
-                raise ValueError("Live replay requires the fixed Groq configuration")
-            quota = QuotaLedger(quota_path)
+            quota = QuotaLedger(quota_path, provider=provider_name)
             if not quota.initialized():
-                raise ValueError("Initialize the shared Groq quota ledger first")
+                raise ValueError("Initialize the shared provider quota ledger first")
             available = quota.available()
             planned_calls = n * (HARD_CALL_LIMIT if guardrails == "off" else 8)
             if (
@@ -209,7 +203,7 @@ async def run(database: Path, guardrails: str, n: int, *, live=False, quota_path
                 raise ValueError("Insufficient local allowance for the hard-capped replay")
             provider = OpenAICompatibleLLM(
                 settings,
-                safe_groq=True,
+                bounded_live=True,
                 use_cache=False,
                 max_requests=planned_calls,
                 max_total_tokens=planned_calls * 900,
@@ -294,7 +288,7 @@ async def run(database: Path, guardrails: str, n: int, *, live=False, quota_path
             "run_id": run_id,
             "guardrails": guardrails,
             "rows": rows,
-            "groq": provider.telemetry if provider else None,
+            provider_name: provider.telemetry if provider else None,
         }
     finally:
         clear_faults(store)

@@ -16,8 +16,8 @@ import requests
 from agentcircuit.config import Settings
 from agentcircuit.experiment.stats import compare, summarize_variant
 from agentcircuit.governance.change_requests import ChangeRequestService
-from agentcircuit.llm import GROQ_BASE_URL, GROQ_MODEL
-from agentcircuit.sim.canary import groq_settings
+from agentcircuit.llm import live_provider, validate_live_provider
+from agentcircuit.sim.canary import live_settings
 from agentcircuit.sim.quota import QuotaLedger
 from agentcircuit.store import Store
 from agentcircuit.supervisor.analyzer import Analysis, analyze_run, deterministic_analysis
@@ -33,11 +33,11 @@ def isolate_environment() -> None:
             os.environ.pop(key)
 
 
-class GroqJSON:
+class LiveJSON:
     def __init__(self, settings: Settings, quota: QuotaLedger):
-        key, model = settings.require_llm()
-        if model != GROQ_MODEL or settings.llm_base_url.rstrip("/") != GROQ_BASE_URL:
-            raise ValueError("Supervisor requires the fixed Groq endpoint and model")
+        self.provider = validate_live_provider(settings)
+        key, self.model = settings.require_llm()
+        self.base_url = settings.llm_base_url.rstrip("/")
         self.headers = {"Authorization": "Bearer " + key}
         self.quota = quota
         self.requests = self.input_tokens = self.output_tokens = 0
@@ -51,18 +51,23 @@ class GroqJSON:
             "Use empty action params when the decision is HOLD. "
         )
         payload = json.dumps({"evidence": evidence, "schema": schema}, separators=(",", ":"))
-        reserve = len(payload.encode()) // 2 + 600
+        options = (
+            {"max_tokens": 1024} if self.provider == "100milionseek"
+            else {"reasoning_effort": "low", "max_completion_tokens": 384}
+        )
+        reserve = (len(payload.encode()) + len(instruction.encode())) // 2 + (
+            1024 if self.provider == "100milionseek" else 600
+        )
         with self.quota.execution_slot():
             ticket = self.quota.reserve(reserve)
             self.requests += 1
             try:
                 response = requests.post(
-                    GROQ_BASE_URL + "/chat/completions",
+                    self.base_url + "/chat/completions",
                     headers=self.headers,
                     json={
-                        "model": GROQ_MODEL,
-                        "reasoning_effort": "low",
-                        "max_completion_tokens": 384,
+                        "model": self.model,
+                        **options,
                         "temperature": 0,
                         "response_format": {"type": "json_object"},
                         "messages": [
@@ -74,10 +79,10 @@ class GroqJSON:
                     allow_redirects=False,
                 )
             except requests.RequestException:
-                raise RuntimeError("Groq transport error") from None
+                raise RuntimeError("Live inference transport error") from None
         self.quota.observe_headers(ticket, response.headers)
         if response.status_code != 200:
-            raise RuntimeError(f"Groq returned HTTP {response.status_code}")
+            raise RuntimeError(f"Live provider returned HTTP {response.status_code}")
         data = response.json()
         usage = data["usage"]
         self.input_tokens += usage["prompt_tokens"]
@@ -106,7 +111,10 @@ def analyze(
             "JOIN sprint2_runs s ON s.run_id=r.id WHERE r.id=?",
             (run_id,),
         )
-        if not source or source["status"] != "completed" or source["provider"] != "groq":
+        if (
+            not source or source["status"] != "completed"
+            or source["provider"] not in {"groq", "100milionseek"}
+        ):
             raise ValueError("A completed real inference run is required")
         if source["mode"] not in {"experiment", "rehearsal", "canary"}:
             raise ValueError("Benchmarks and synthetic fixtures cannot be analyzed as real runs")
@@ -133,10 +141,13 @@ def analyze(
         baseline = deterministic_analysis(stats, traces)
         detected_at = datetime.now(UTC).isoformat()
         if live:
-            quota = QuotaLedger(Path(".cache/sprint2-quota.db"))
+            settings = live_settings()
+            quota = QuotaLedger(
+                Path(".cache/sprint2-quota.db"), provider=live_provider(settings.llm_base_url)
+            )
             if not quota.initialized():
                 raise ValueError("Quota ledger has no verified observed usage")
-            model = GroqJSON(groq_settings(), quota)
+            model = LiveJSON(settings, quota)
         try:
             answer = asyncio.run(analyze_run(stats, traces, model, max_attempts=3))
         except RuntimeError as exc:
@@ -219,6 +230,8 @@ def analyze(
             "errors": errors,
             "proposal_id": proposal,
             "provider_usage": {
+                "provider": model.provider,
+                "model": model.model,
                 "requests": model.requests,
                 "input_tokens": model.input_tokens,
                 "output_tokens": model.output_tokens,
@@ -239,7 +252,7 @@ def main() -> int:
     parser.add_argument("--run-id", default="s2_rehearsal1655")
     parser.add_argument("--warehouse-snapshot", type=Path)
     parser.add_argument("--flag-baseline", type=Path)
-    parser.add_argument("--live-groq", action="store_true")
+    parser.add_argument("--live", "--live-groq", dest="live", action="store_true")
     args = parser.parse_args()
     isolate_environment()
     print(
@@ -247,7 +260,7 @@ def main() -> int:
             analyze(
                 args.database,
                 args.run_id,
-                live=args.live_groq,
+                live=args.live,
                 snapshot=args.warehouse_snapshot,
                 baseline_path=args.flag_baseline,
             )

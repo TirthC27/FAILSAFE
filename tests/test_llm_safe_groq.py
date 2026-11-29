@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from agentcircuit.config import Settings
+from agentcircuit.config import ConfigurationError, Settings
 from agentcircuit.llm import (
     GROQ_BASE_URL,
     GROQ_MAX_COMPLETION_TOKENS,
     GROQ_MODEL,
+    HMS_BASE_URL,
+    HMS_MAX_COMPLETION_TOKENS,
+    HMS_MODEL,
     LLMRequestBudgetExceeded,
     OpenAICompatibleLLM,
 )
@@ -93,6 +97,33 @@ async def test_safe_mode_pins_payload_disables_cache_and_captures_headers(monkey
 
 
 @pytest.mark.asyncio
+async def test_provider_tool_call_parsing_preserves_name_arguments_and_id(monkeypatch):
+    import openai
+
+    call = SimpleNamespace(
+        id="provider-call-1",
+        function=SimpleNamespace(name="read", arguments='{"path":"orders.json"}'),
+    )
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))],
+        usage=SimpleNamespace(prompt_tokens=7, completion_tokens=2),
+    )
+    raw = SimpleNamespace(headers={}, parse=lambda: response)
+    create = AsyncMock(return_value=raw)
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(with_raw_response=SimpleNamespace(create=create))
+        )
+    )
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: client)
+    llm = OpenAICompatibleLLM(settings(), safe_groq=True)
+    result = await llm.complete([{"role": "user", "content": "sample"}], [])
+    assert result.tool_calls[0].name == "read"
+    assert result.tool_calls[0].arguments == {"path": "orders.json"}
+    assert result.tool_calls[0].call_id == "provider-call-1"
+
+
+@pytest.mark.asyncio
 async def test_total_request_budget_blocks_before_provider_call(monkeypatch):
     import openai
 
@@ -152,3 +183,45 @@ async def test_transient_429_honors_bounded_retry_after(monkeypatch):
     assert result.content == "ok"
     assert create.await_count == 2
     sleeper.assert_awaited_once_with(1.25)
+
+
+@pytest.mark.asyncio
+async def test_deepseek_payload_and_key_are_bound_to_the_correct_provider(monkeypatch):
+    import openai
+
+    create = AsyncMock(return_value=Raw())
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(with_raw_response=SimpleNamespace(create=create)),
+        ),
+        close=AsyncMock(),
+    )
+    calls = []
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: calls.append(kwargs) or client)
+    http_clients = []
+    monkeypatch.setattr(
+        openai, "DefaultAsyncHttpxClient", lambda **kwargs: http_clients.append(kwargs) or object()
+    )
+    configured = replace(
+        settings(), llm_api_key="hms-offline", llm_base_url=HMS_BASE_URL, llm_model=HMS_MODEL
+    )
+    with pytest.raises(ConfigurationError, match="matching supported endpoint"):
+        OpenAICompatibleLLM(configured, safe_groq=True)
+    assert not calls
+
+    llm = OpenAICompatibleLLM(configured, bounded_live=True)
+    try:
+        with pytest.raises(ValueError, match="fixed 100milionseek"):
+            await llm.complete([], [], model=GROQ_MODEL)
+        tools = [{"type": "function", "function": {"name": "lookup"}}]
+        await llm.complete([{"role": "user", "content": "Lookup sample"}], tools)
+        payload = create.await_args.kwargs
+        assert payload["model"] == HMS_MODEL and payload["tools"] == tools
+        assert payload["max_tokens"] == HMS_MAX_COMPLETION_TOKENS
+        assert "reasoning_effort" not in payload
+        assert "max_completion_tokens" not in payload and "parallel_tool_calls" not in payload
+        assert calls[0]["base_url"] == HMS_BASE_URL
+        assert http_clients == [{"follow_redirects": False}]
+        assert llm._semaphore._value == 1
+    finally:
+        await llm.aclose()

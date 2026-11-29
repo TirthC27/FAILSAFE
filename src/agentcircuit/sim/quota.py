@@ -1,4 +1,4 @@
-"""Conservative project-wide Groq quota tracking across resumes and processes."""
+"""Conservative provider quota tracking across resumes and processes."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 from time import time
 
 from agentcircuit.config import project_value
-from agentcircuit.llm import LLMRequestBudgetExceeded
+from agentcircuit.llm import GROQ_BASE_URL, LLMRequestBudgetExceeded, live_provider
 
 DAY_SECONDS = 86_400
 DAY_REQUESTS = 800
@@ -31,12 +31,26 @@ def _reset_seconds(raw: str) -> float:
 class QuotaLedger:
     """Account for attempts before sending. Failed or unknown requests retain reservations."""
 
-    def __init__(self, path: Path, *, reserve_requests: int = 0, reserve_tokens: int = 0) -> None:
+    @staticmethod
+    def provider_path(path: Path, provider: str) -> Path:
+        return path.with_name(f"{path.stem}-100milionseek{path.suffix}") if (
+            provider == "100milionseek"
+        ) else path
+
+    def __init__(
+        self, path: Path, *, reserve_requests: int = 0, reserve_tokens: int = 0,
+        provider: str = "groq",
+    ) -> None:
+        self.provider = provider
+        path = self.provider_path(path, provider)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.reserve_requests = reserve_requests
         self.reserve_tokens = reserve_tokens
-        self.scope = project_value("FAILSAFE_GROQ_QUOTA_SCOPE", "project-groq")
+        self.scope = (
+            "project-100milionseek" if provider == "100milionseek"
+            else project_value("FAILSAFE_GROQ_QUOTA_SCOPE", "project-groq")
+        )
         self.db = sqlite3.connect(path, timeout=10)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
@@ -71,10 +85,13 @@ class QuotaLedger:
         report = self.provider_windows(timestamp)
         if remaining := report.get("daily_requests"):
             limit = min(limit, max(0, remaining["remaining"] - self.reserve_requests))
+        tokens_left = max(0, DAY_TOKENS - tokens - self.reserve_tokens)
+        if daily_tokens := report.get("daily_tokens"):
+            tokens_left = min(tokens_left, max(0, daily_tokens["remaining"] - self.reserve_tokens))
         return {
             "as_of": datetime.fromtimestamp(timestamp, UTC).isoformat(),
             "requests_remaining_local": limit,
-            "tokens_remaining_local": max(0, DAY_TOKENS - tokens - self.reserve_tokens),
+            "tokens_remaining_local": tokens_left,
             "tracked_requests_24h": requests,
             "tracked_tokens_24h": tokens,
         }
@@ -86,6 +103,12 @@ class QuotaLedger:
             if re.fullmatch(r"x-ratelimit-(limit|remaining|reset)-(tokens|requests)", key)
             and re.fullmatch(r"[0-9.hms]+", str(value))
         }
+        if self.provider == "100milionseek":
+            safe = {
+                name: str(headers[name])
+                for name in ("x-quota-limit", "x-quota-remaining", "x-quota-reset")
+                if name in headers
+            }
         if safe:
             with self.db:
                 self.db.execute(
@@ -112,6 +135,21 @@ class QuotaLedger:
             (ticket,),
         ).fetchone()
         windows = {"observed_at": datetime.fromtimestamp(observed, UTC).isoformat()}
+        if self.provider == "100milionseek":
+            raw_limit = headers.get("x-quota-limit", "")
+            raw_remaining = headers.get("x-quota-remaining", "")
+            try:
+                reset = datetime.fromisoformat(headers.get("x-quota-reset", "")).timestamp()
+            except (ValueError, OverflowError, OSError):
+                reset = 0
+            if raw_limit.isdigit():
+                windows["daily_tokens_limit"] = int(raw_limit)
+            if raw_remaining.isdigit() and observed <= now < reset:
+                windows["daily_tokens"] = {
+                    "remaining": max(0, int(raw_remaining) - later[1]),
+                    "limit": windows.get("daily_tokens_limit"),
+                }
+            return windows
         for suffix, name, used in (
             ("requests", "daily_requests", later[0]),
             ("tokens", "minute_tokens", later[1]),
@@ -130,7 +168,8 @@ class QuotaLedger:
         return windows
 
     def initialized(self) -> bool:
-        return (
+        # The free-only endpoint reports its remaining quota on the first bounded request.
+        return self.provider == "100milionseek" or (
             self.db.execute(
                 "SELECT 1 FROM quota_attempts WHERE source IS NOT NULL LIMIT 1"
             ).fetchone()
@@ -182,7 +221,9 @@ class QuotaLedger:
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc):
                     raise
-                raise LLMRequestBudgetExceeded("Another Groq request is in flight") from None
+                raise LLMRequestBudgetExceeded(
+                    "Another live inference request is in flight"
+                ) from None
             yield
         finally:
             gate.close()
@@ -191,9 +232,13 @@ class QuotaLedger:
         self.db.close()
 
 
-def feasible_conversations(requests: int, tokens: int) -> int:
-    """Use rounded-up Sprint 1 averages with approximately 25% token headroom."""
-    return max(0, min(requests // 4, tokens // 2034))
+def planning_tokens(provider: str) -> int:
+    # Groq uses Sprint 1 averages with headroom. DeepSeek has a larger output cap.
+    return 4500 if provider == "100milionseek" else 2034
+
+
+def feasible_conversations(requests: int, tokens: int, *, provider: str = "groq") -> int:
+    return max(0, min(requests // 4, tokens // planning_tokens(provider)))
 
 
 def main() -> int:
@@ -206,7 +251,9 @@ def main() -> int:
     observation = args.source, args.observed_requests, args.observed_tokens
     if any(x is not None for x in observation) and (not args.source or None in observation):
         parser.error("provide the source and both observed usage counts")
-    ledger = QuotaLedger(args.ledger)
+    ledger = QuotaLedger(
+        args.ledger, provider=live_provider(project_value("LLM_BASE_URL", GROQ_BASE_URL))
+    )
     try:
         if args.source:
             ledger.seed(args.source, requests=args.observed_requests, tokens=args.observed_tokens)
@@ -220,6 +267,7 @@ def main() -> int:
                     "estimated_conversations": feasible_conversations(
                         int(snapshot["requests_remaining_local"]),
                         int(snapshot["tokens_remaining_local"]),
+                        provider=ledger.provider,
                     ),
                 }
             )

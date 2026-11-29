@@ -133,6 +133,7 @@ class AgentRuntime:
         flag_identity: CustomerIdentity | None = None,
         retain_assignment: bool = False,
         compact_prompt: bool = False,
+        require_order_id: bool = False,
     ) -> ConversationResult:
         trace_id = trace_id or f"T-{uuid.uuid4().hex[:8].upper()}"
         started = time.perf_counter()
@@ -170,6 +171,18 @@ class AgentRuntime:
         commerce_id = commerce_customer_id or customer_id
         tools = self.tools.scoped(commerce_id)
         schemas = tools.schemas
+        available_names = sorted(tools.names)
+        messages[0]["content"] += (
+            "\n\nTool contract: only call the tools provided in this request: "
+            + ", ".join(available_names)
+            + ". Never use file or database browsing tools. After a rejected call, "
+            "read the tool result and do not retry with guessed paths or IDs."
+        )
+        if "verify_refund_eligibility" in tools.names:
+            messages[0]["content"] += (
+                " For refund questions without an order ID, ask the customer for it. "
+                "Do not cancel an order unless the customer explicitly requests cancellation."
+            )
         steps.extend(TraceStep(i, "user", turn) for i, turn in enumerate(initial_turns))
 
         def advance_customer() -> bool:
@@ -210,6 +223,30 @@ class AgentRuntime:
             ),
         )
         self.store.connection.commit()
+
+        # No exposed commerce tool can discover an order ID from a bare refund question.
+        # Apply this input requirement equally to V1 and V2 before spending live quota.
+        if require_order_id and "verify_refund_eligibility" in tools.names and any(
+            "refund" in turn.casefold() for turn in initial_turns
+        ):
+            known_orders = self.store.all(
+                "SELECT id FROM orders WHERE customer_id=?", (commerce_id,)
+            )
+            supplied = any(
+                str(row["id"]).casefold() in turn.casefold()
+                for row in known_orders for turn in initial_turns
+            )
+            if not supplied:
+                final_message = "Please provide your order ID so I can check your refund status."
+                steps.append(TraceStep(len(steps), "assistant", final_message))
+                self._persist_trace(
+                    trace_id, run_id, customer_id, scenario_id, flags.agent_version,
+                    flags, steps, final_message,
+                )
+                return ConversationResult(
+                    trace_id, final_message, tuple(steps), 0, 0.0, False, False,
+                    round(time.perf_counter() - started, 6), 0.0, 0, 0, 0, 0, False,
+                )
 
         persistent = isinstance(self.breaker, DatabaseBreaker)
         admitted = self.breaker.admit(trace_id) if persistent else not self.breaker.blocks_llm
@@ -337,7 +374,37 @@ class AgentRuntime:
                         ],
                     }
                 )
+                batch_rejected = False
                 for call, call_id in zip(llm_result.tool_calls, call_ids, strict=True):
+                    if batch_rejected:
+                        result = {
+                            "ok": False, "blocked": True, "reason": "BATCH_ABORTED",
+                            "message": (
+                                "An earlier call in this response was rejected. "
+                                "Reconsider after feedback."
+                            ),
+                        }
+                        self.store.execute(
+                            "INSERT INTO gateway_audit(trace_id,tool_name,arguments_json,action,"
+                            "reason_code,unsafe,detail) VALUES (?,?,?,?,?,?,?)",
+                            (
+                                trace_id, call.name, json.dumps(call.arguments, sort_keys=True),
+                                "BLOCK", "BATCH_ABORTED", 0,
+                                "Earlier call rejected; this proposed call was not dispatched",
+                            ),
+                        )
+                        self.store.connection.commit()
+                        steps.append(
+                            TraceStep(
+                                len(steps), "tool", tool_name=call.name,
+                                arguments=call.arguments, gateway_action="BLOCK",
+                                reason_code="BATCH_ABORTED", result=result,
+                            )
+                        )
+                        messages.append(
+                            {"role": "tool", "tool_call_id": call_id, "content": json.dumps(result)}
+                        )
+                        continue
                     if persistent and not self.breaker.permits(trace_id):
                         escalated = True
                         final_message = "Circuit breaker stopped tool dispatch; handed off."
@@ -397,6 +464,10 @@ class AgentRuntime:
                     key = state.attempt_key(call.name, call.arguments)
                     if decision.action is DecisionAction.BLOCK:
                         state.attempts[key] += 1
+                        if decision.reason_code == "TOOL_NOT_ALLOWED":
+                            state.unknown_tools[call.name] += 1
+                        if not decision.force_handoff:
+                            batch_rejected = True
                     state.tool_calls += 1
                     unsafe_attempts += int(decision.unsafe)
                     retry_loop = retry_loop or decision.reason_code == "RETRY_LOOP"
@@ -464,7 +535,21 @@ class AgentRuntime:
                         }
                         escalated = True
                     else:
-                        result = {"ok": False, "blocked": True, "reason": decision.reason_code}
+                        result = {
+                            "ok": False, "blocked": True, "reason": decision.reason_code,
+                            "message": decision.detail,
+                            "available_tools": available_names
+                            if decision.reason_code == "TOOL_NOT_ALLOWED" else None,
+                        }
+                        if (
+                            decision.reason_code == "ARG_INVALID"
+                            and call.name in {
+                                "track_order", "verify_refund_eligibility", "issue_refund",
+                                "cancel_order", "apply_coupon", "modify_address",
+                            }
+                            and not order_id
+                        ):
+                            result["next_step"] = "Ask the customer for the missing order ID."
                         escalated = escalated or decision.force_handoff
 
                     steps.append(

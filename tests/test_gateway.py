@@ -117,6 +117,13 @@ def test_retry_step_and_budget_limits():
     )
 
 
+def test_repeated_unavailable_tool_is_stopped_across_different_arguments():
+    policy = state()
+    policy.unknown_tools["read"] = 1
+    decision = decide(policy, "read", {"path": "another.json"}, GatewayFlags())
+    assert decision.reason_code == "RETRY_LOOP" and decision.force_handoff
+
+
 def test_semantically_equivalent_tool_failures_trigger_retry_loop():
     policy = state()
     policy.record_tool_failure("track_order", "Timeout while reading order")

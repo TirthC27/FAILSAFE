@@ -78,7 +78,7 @@ async def test_live_final_requires_completed_live_rehearsal(tmp_path, monkeypatc
     monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-20b")
     monkeypatch.setenv("LLM_MAX_CONCURRENCY", "1")
     monkeypatch.setenv("FLAGSMITH_API_URL", "https://edge.api.flagsmith.com/api/v1/")
-    monkeypatch.setattr(runner, "groq_settings", lambda: runner.Settings.from_env(read_only=True))
+    monkeypatch.setattr(runner, "live_settings", lambda: runner.Settings.from_env(read_only=True))
     args = argparse.Namespace(
         mode="experiment",
         database=tmp_path / "case.db",

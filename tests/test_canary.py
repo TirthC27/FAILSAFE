@@ -208,7 +208,7 @@ async def test_canary_checkpoints_real_assignment_without_experiment_events(tmp_
         def close(self):
             pass
 
-    monkeypatch.setattr(runner, "groq_settings", lambda: project_settings)
+    monkeypatch.setattr(runner, "live_settings", lambda: project_settings)
     monkeypatch.setattr(runner, "require_rollout", lambda *args: "approved")
     monkeypatch.setattr(runner, "applied_rollout", lambda *args: ("approved", 10))
     monkeypatch.setattr(runner, "verify_sdk_allocation", lambda *args: None)

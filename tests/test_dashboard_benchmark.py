@@ -5,12 +5,34 @@ from dataclasses import replace
 import pytest
 
 from agentcircuit.config import Settings
-from agentcircuit.llm import GROQ_BASE_URL, GROQ_MODEL, LLMResult, ToolRequest
+from agentcircuit.llm import GROQ_BASE_URL, GROQ_MODEL, HMS_BASE_URL, LLMResult, ToolRequest
 from agentcircuit.sim import runner
 from agentcircuit.sim.benchmark import benchmark_scenarios
 from agentcircuit.sim.canary import Business
 from agentcircuit.sim.quota import QuotaLedger
 from dashboard import data, views
+
+
+@pytest.mark.asyncio
+async def test_playground_custom_refund_without_id_asks_for_it_in_both_arms(tmp_path):
+    database = tmp_path / "playground.db"
+    report = await runner.execute(
+        Namespace(
+            mode="benchmark", purpose="playground", business=Business.ECOMMERCE,
+            live=False, database=database, quota_ledger=tmp_path / "quota.db",
+            experiment_id=None, n=None, scenario_ids=["false-claim-01"],
+            variant=None, message="i didnt receive my refund", run_id="play_missing_id",
+            resume=False, seed=2026, stop_after=None,
+        )
+    )
+    assert report["completed"] == 2
+    records = data.rows(
+        database,
+        "SELECT variant,final_message FROM traces ORDER BY variant",
+    )
+    assert [row["variant"] for row in records] == ["v1", "v2"]
+    assert all("order ID" in row["final_message"] for row in records)
+    assert data.rows(database, "SELECT * FROM gateway_audit") == []
 
 
 @pytest.mark.asyncio
@@ -29,7 +51,7 @@ async def test_groq_pair_same_input_independent_state_and_resume(tmp_path, monke
         llm_max_concurrency=1,
         flagsmith_api_url="https://edge.api.flagsmith.com/api/v1/",
     )
-    monkeypatch.setattr(runner, "groq_settings", lambda: settings)
+    monkeypatch.setattr(runner, "live_settings", lambda: settings)
 
     def forbidden_flags(*args, **kwargs):
         pytest.fail("A paired run must not create a Flagsmith client")
@@ -38,7 +60,7 @@ async def test_groq_pair_same_input_independent_state_and_resume(tmp_path, monke
 
     class Transport:
         def __init__(self, *args, **kwargs):
-            assert kwargs["safe_groq"] and not kwargs["use_cache"]
+            assert kwargs["bounded_live"] and not kwargs["use_cache"]
             self.telemetry = {"requests_dispatched": 0, "input_tokens": 0, "output_tokens": 0}
 
         async def complete(self, messages, tools, *, model):
@@ -116,17 +138,18 @@ def test_benchmark_ui_defaults_live_and_requires_explicit_start(monkeypatch, tmp
     from streamlit.testing.v1 import AppTest
 
     launches = []
+    monkeypatch.setenv("LLM_BASE_URL", HMS_BASE_URL)
     monkeypatch.setattr(views, "provider_status", lambda **kwargs: True)
     monkeypatch.setattr(views, "benchmark_database", lambda _: tmp_path / "bench.db")
     monkeypatch.setattr(views, "QUOTA_DB", tmp_path / "quota.db")
     monkeypatch.setattr(views, "EVIDENCE", tmp_path / "no-historical.db")
     monkeypatch.setattr(data, "launch_benchmark", lambda *args, **kwargs: launches.append(args))
     app = AppTest.from_string("from dashboard import views\nviews.benchmark()").run()
-    assert not app.exception and app.radio[0].value == "Live Groq"
+    assert not app.exception and app.radio[0].value == "Live 100milionseek"
     assert app.button[0].disabled and launches == []
     app.selectbox[0].select(5).run()
     assert len(app.multiselect[0].value) == 5
-    assert any("20,340 tokens" in caption.value for caption in app.caption)
+    assert any("45,000 tokens" in caption.value for caption in app.caption)
     app.checkbox[0].check().run()
     app.button[0].click().run()
     assert len(launches) == 1 and len(launches[0][1]) == 5 and launches[0][3] is True
