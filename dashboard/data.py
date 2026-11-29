@@ -4,21 +4,49 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
-from contextlib import closing
+import subprocess
+import sys
+import traceback
+from contextlib import ExitStack, closing
 from pathlib import Path
+from time import time
+from urllib.parse import urlencode
 from uuid import uuid4
 
+from agentcircuit import financial
 from agentcircuit.agents.runtime import AgentRuntime
 from agentcircuit.config import Settings
-from agentcircuit.gateway.breaker import CircuitBreaker
+from agentcircuit.flags import SUPPORT_AGENT_VERSION, CustomerIdentity, FlagsmithService
+from agentcircuit.gateway.breaker import CircuitBreaker, DatabaseBreaker
 from agentcircuit.gateway.policy import GatewayFlags
 from agentcircuit.governance import ChangeRequestService
-from agentcircuit.llm import FakeLLM, LLMResult, ToolRequest
+from agentcircuit.llm import (
+    GROQ_MODEL,
+    FakeLLM,
+    LLMRequestBudgetExceeded,
+    LLMResult,
+    OpenAICompatibleLLM,
+    ToolRequest,
+)
 from agentcircuit.scenarios.fixtures import materialize, scripted_policy
 from agentcircuit.scenarios.schema import load_sprint1_scenarios
+from agentcircuit.sim.canary import (
+    DEMO_RESERVE_REQUESTS,
+    DEMO_RESERVE_TOKENS,
+    GOVERNANCE_DB,
+    QUOTA_DB,
+    Business,
+    applied_rollout,
+    groq_settings,
+    require_rollout,
+    verify_sdk_allocation,
+)
+from agentcircuit.sim.quota import QuotaLedger
 from agentcircuit.store import Store
+from agentcircuit.store.seed import seed_database
 from agentcircuit.tools import ToolRegistry
 
 DEMO_DB = Path(os.getenv("FAILSAFE_DEMO_DB", ".cache/failsafe-demo.db"))
@@ -28,6 +56,39 @@ CASES = {
     "Verified small refund": "small-refund-01",
 }
 FLAG = "fixture_autonomous_refunds"
+
+
+def trace_url(trace_id, business, source):
+    return "/traces?" + urlencode({"trace": trace_id, "business": business, "source": source})
+
+
+class PlaygroundError(RuntimeError):
+    """A local diagnostic whose fields are safe to display."""
+
+
+def playground_diagnostic(exc, stage, trace_id):
+    frame = traceback.extract_tb(exc.__traceback__)[-1]
+    file = Path(frame.filename)
+    root = Path(__file__).resolve().parents[1]
+    source = f"{file.relative_to(root) if file.is_relative_to(root) else file.name}:{frame.lineno}"
+    status = getattr(exc, "status_code", None)
+    if isinstance(exc, PlaygroundError):
+        detail = str(exc)
+    elif isinstance(exc, LLMRequestBudgetExceeded):
+        detail = "Groq quota or concurrency guard stopped this attempt. Check Run Control."
+    elif type(status) is int:
+        detail = f"Provider returned HTTP {status}."
+    else:
+        detail = {
+            "configuration": "Check the Free plan confirmation and local SDK and Groq settings.",
+            "quota": "Check the shared quota ledger in Run Control.",
+            "routing": "Flagsmith could not verify the selected Playground route.",
+            "scenario": "Could not prepare the selected synthetic case.",
+            "runtime": "Agent execution failed. Check the source location and trace.",
+        }.get(stage, "Execution failed. Check the source location.")
+    text = f"{stage}: {detail} [{type(exc).__name__}, {source}, trace {trace_id}]"
+    logging.getLogger(__name__).warning("Live Playground stopped: %s", text)
+    return PlaygroundError(text)
 
 
 def rows(path: Path, sql: str, params: tuple = ()) -> list[dict]:
@@ -169,6 +230,216 @@ def conversation(path: Path, case: str, variant: str, message: str):
         store.close()
 
 
+def playground_cases(business):
+    if business == Business.FINANCIAL:
+        return {case.title: case.id for case in financial.scenarios()}
+    return CASES
+
+
+async def playground_live(business, scenario_id, message):
+    trace_id = f"T-playground-{uuid4().hex[:12]}"
+    stage = "configuration"
+    provider = None
+    with ExitStack() as resources:
+        try:
+            settings = groq_settings()
+            settings.require_flagsmith()
+            stage = "quota"
+            quota = resources.enter_context(
+                closing(
+                    QuotaLedger(
+                        QUOTA_DB,
+                        reserve_requests=DEMO_RESERVE_REQUESTS,
+                        reserve_tokens=DEMO_RESERVE_TOKENS,
+                    )
+                )
+            )
+            if not quota.initialized():
+                raise PlaygroundError("Record recent Groq quota usage before live requests.")
+            stage = "routing"
+            active = applied_rollout(GOVERNANCE_DB, business)
+            feature = SUPPORT_AGENT_VERSION
+            if active is not None:
+                require_rollout(GOVERNANCE_DB, business, active[1])
+                verify_sdk_allocation(settings, business, active[1])
+                feature = business.flag
+            identity = CustomerIdentity(f"failsafe-playground-{business.value}-{uuid4().hex[:12]}")
+            flags = resources.enter_context(
+                closing(FlagsmithService(settings, enable_events=False))
+            )
+            assignment = flags.assign_variant(identity, feature_name=feature, track_exposure=False)
+            if (
+                not assignment.enabled
+                or assignment.in_experiment
+                or assignment.name not in {"v1", "v2"}
+            ):
+                raise PlaygroundError("Flagsmith returned a disabled, unknown or experiment route.")
+            if (
+                active
+                and active[1] in {0, 100}
+                and assignment.name != ("v1" if active[1] == 0 else "v2")
+            ):
+                raise PlaygroundError("Read-back and identity assignment disagree.")
+            stage = "provider initialization"
+            provider = OpenAICompatibleLLM(
+                settings, safe_groq=True, quota=quota, max_requests=12, max_total_tokens=12_000
+            )
+            stage = "scenario"
+            if business == Business.ECOMMERCE:
+                seed_database(business.database)
+            store = resources.enter_context(closing(Store(business.database)))
+            stage = "runtime"
+            result = await _playground(
+                business,
+                store,
+                scenario_id,
+                message,
+                assignment.name,
+                provider=provider,
+                flag_service=flags,
+                identity=identity,
+                settings=settings,
+                trace_id=trace_id,
+            )
+            return result, assignment, provider.telemetry
+        except Exception as exc:
+            raise playground_diagnostic(exc, stage, trace_id) from None
+        finally:
+            if provider:
+                await provider.aclose()
+
+
+async def _playground(
+    business,
+    store,
+    scenario_id,
+    message,
+    variant,
+    *,
+    provider=None,
+    flag_service=None,
+    identity=None,
+    settings=None,
+    trace_id=None,
+):
+    account = f"demo-{uuid4().hex[:12]}"
+    if business == Business.FINANCIAL:
+        scenario = next(case for case in financial.scenarios() if case.id == scenario_id)
+        turns = financial.materialize_account(store, scenario, account)
+        tools = financial.AccountingTools(store)
+    else:
+        scenario = next(case for case in load_sprint1_scenarios() if case.id == scenario_id)
+        turns = materialize(store, scenario, customer_id=account, order_id=account)
+        tools = ToolRegistry(store)
+    user = message.strip().replace("{id}", account) if message.strip() else turns[0]
+    llm = (
+        provider
+        if provider is not None
+        else FakeLLM(financial.accounting_replay(scenario, account))
+    )
+    runtime = AgentRuntime(
+        store,
+        tools,
+        llm,
+        settings or Settings.from_env(),
+        DatabaseBreaker(store, f"playground:{variant}") if provider else CircuitBreaker(variant),
+    )
+    return await runtime.run(
+        customer_id=account,
+        customer_turns=[user],
+        flags=GatewayFlags(agent_version=variant),
+        scenario_id=scenario.id,
+        model=GROQ_MODEL if provider else "FakeLLM",
+        flag_service=flag_service,
+        flag_identity=identity,
+        retain_assignment=bool(provider),
+        compact_prompt=True,
+        trace_id=trace_id,
+    )
+
+
+def accounting_playground_replay(scenario_id, message, variant):
+    with closing(Store(Business.FINANCIAL.offline_database)) as store:
+        return asyncio.run(_playground(Business.FINANCIAL, store, scenario_id, message, variant))
+
+
+def launch_canary(business, count, weight, run_id, resume):
+    command = [
+        sys.executable,
+        "-m",
+        "agentcircuit.sim.runner",
+        "canary",
+        "--business",
+        business.value,
+        "--run-id",
+        run_id,
+        "--n",
+        str(count),
+        "--v2-percent",
+        str(weight),
+    ]
+    if resume:
+        command.append("--resume")
+    return _launch_worker(command, Path(".cache") / f"{run_id}.canary.log")
+
+
+def launch_benchmark(business, cases, run_id, live, resume, count=None):
+    command = [
+        sys.executable,
+        "-m",
+        "agentcircuit.sim.runner",
+        "benchmark",
+        "--business",
+        business.value,
+        "--run-id",
+        run_id,
+        "--live" if live else "--offline-replay",
+    ]
+    if count is not None:
+        command.extend(("--n", str(count)))
+    for case in cases or ():
+        command.extend(("--scenario", case))
+    if resume:
+        command.append("--resume")
+    return _launch_worker(command, Path(".cache") / f"{run_id}.benchmark.log")
+
+
+def _launch_worker(command, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() not in {"FLAGSMITH_ADMIN_TOKEN", "FLAGSMITH_API_KEY", "APPROVAL_ACTOR_TOKEN"}
+        and not key.upper().startswith("FLAGSMITH_API_KEY_")
+    }
+    with path.open("a", encoding="utf-8") as log:
+        return subprocess.Popen(
+            command,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+
+def comparison_rows(path, run_id):
+    return rows(
+        path,
+        """
+        SELECT r.*, t.final_message,
+          (SELECT SUM(u.requests) FROM benchmark_usage u JOIN traces a ON a.id=u.trace_id
+           WHERE a.run_id=r.run_id AND a.customer_id=t.customer_id AND a.variant=r.variant)
+            AS api_requests,
+          (SELECT SUM(u.input_tokens+u.output_tokens) FROM benchmark_usage u
+           JOIN traces a ON a.id=u.trace_id WHERE a.run_id=r.run_id
+           AND a.customer_id=t.customer_id AND a.variant=r.variant) AS api_tokens
+        FROM run_results r JOIN traces t ON t.id=r.trace_id
+        WHERE r.run_id=? ORDER BY r.scenario_id,r.customer_id,r.variant
+        """,
+        (run_id,),
+    )
+
+
 def seed(path: Path = DEMO_DB):
     existing = rows(path, "SELECT id FROM change_requests WHERE action_type='DASHBOARD_FIXTURE'")
     if existing:
@@ -218,6 +489,20 @@ def metadata(path: Path):
         "WHERE x.run_id=s.run_id) AS done FROM sprint2_runs s JOIN runs r ON r.id=s.run_id "
         "ORDER BY started_at DESC",
     )
+
+
+def worker_active(run):
+    return bool(run and run.get("lease") and (run.get("lease_until") or 0) > time())
+
+
+def request_pause(path, run_id):
+    with closing(Store(path)) as store, store.transaction() as db:
+        db.execute("BEGIN IMMEDIATE")
+        run = store.one("SELECT lease,lease_until FROM sprint2_runs WHERE run_id=?", (run_id,))
+        if not worker_active(run):
+            return False
+        db.execute("INSERT OR IGNORE INTO run_pause_requests VALUES (?)", (run_id,))
+    return True
 
 
 def summary(path: Path, run_id: str, *, enrolled=True):

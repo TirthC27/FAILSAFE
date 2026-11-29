@@ -22,11 +22,37 @@ border:1px solid #7996d0; border-radius:.4rem; color:#638ff5;}
 """,
     unsafe_allow_html=True,
 )
+
+
+def remember_business():
+    business = st.session_state.get("_business_selector")
+    if business in set(views.Business):
+        st.session_state["selected_business"] = views.Business(business)
+        st.query_params["business"] = views.Business(business).value
+    else:
+        st.session_state["_business_selector"] = views.selected_business()
+
+
+linked_business = st.query_params.get("business")
+if linked_business in set(views.Business) and linked_business != views.selected_business():
+    st.session_state["selected_business"] = views.Business(linked_business)
+    st.session_state["_business_selector"] = views.Business(linked_business)
+st.session_state.setdefault("_business_selector", views.selected_business())
+
+
 with st.sidebar:
     st.markdown("## ◈ FAILSAFE")
     st.caption("When AI fails, your business doesn't have to.")
     st.markdown('<span class="failsafe-tag">SIMULATED TRAFFIC</span>', unsafe_allow_html=True)
     st.caption("Commercial costs are notional.")
+    st.selectbox(
+        "Business environment",
+        list(views.Business),
+        index=None,
+        format_func=lambda business: business.label,
+        key="_business_selector",
+        on_change=remember_business,
+    )
 
 page = st.navigation(
     {
@@ -48,4 +74,6 @@ page = st.navigation(
         ],
     }
 )
+if "business" not in st.query_params and views.selected_business() == views.Business.FINANCIAL:
+    st.query_params["business"] = views.Business.FINANCIAL.value
 page.run()
