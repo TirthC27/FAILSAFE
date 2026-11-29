@@ -1,0 +1,24 @@
+{
+  "node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2": {
+    "file": "lab-Dispecij.woff2",
+    "src": "node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2"
+  },
+  "node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2": {
+    "file": "lab-Bj2R_7yk.woff2",
+    "src": "node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2"
+  },
+  "src/index.tsx": {
+    "file": "lab-DqnWcniI.js",
+    "name": "index",
+    "src": "src/index.tsx",
+    "isEntry": true,
+    "assets": [
+      "lab-Bj2R_7yk.woff2",
+      "lab-Dispecij.woff2"
+    ]
+  },
+  "style.css": {
+    "file": "lab-BCADGyWc.css",
+    "src": "style.css"
+  }
+}

@@ -18,6 +18,7 @@ from streamlit import config
 PAGES = {
     "approvals",
     "benchmark",
+    "design_lab",
     "experiment",
     "flags",
     "impact",

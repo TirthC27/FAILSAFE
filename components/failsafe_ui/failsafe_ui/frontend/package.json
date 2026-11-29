@@ -1,0 +1,25 @@
+{
+  "name": "failsafe-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@streamlit/component-v2-lib": "0.2.0",
+    "geist": "1.7.2",
+    "lucide-react": "0.454.0",
+    "motion": "14.14.0",
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.5",
+    "typescript": "6.0.3",
+    "vite": "8.3.8"
+  }
+}

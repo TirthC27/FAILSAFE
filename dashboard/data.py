@@ -18,18 +18,18 @@ from uuid import uuid4
 
 from agentcircuit import financial
 from agentcircuit.agents.runtime import AgentRuntime
-from agentcircuit.config import Settings
+from agentcircuit.config import Settings, project_value
 from agentcircuit.flags import SUPPORT_AGENT_VERSION, CustomerIdentity, FlagsmithService
 from agentcircuit.gateway.breaker import CircuitBreaker, DatabaseBreaker
 from agentcircuit.gateway.policy import GatewayFlags
 from agentcircuit.governance import ChangeRequestService
 from agentcircuit.llm import (
-    GROQ_MODEL,
     FakeLLM,
     LLMRequestBudgetExceeded,
     LLMResult,
     OpenAICompatibleLLM,
     ToolRequest,
+    live_provider,
 )
 from agentcircuit.scenarios.fixtures import materialize, scripted_policy
 from agentcircuit.scenarios.schema import load_sprint1_scenarios
@@ -40,7 +40,7 @@ from agentcircuit.sim.canary import (
     QUOTA_DB,
     Business,
     applied_rollout,
-    groq_settings,
+    live_settings,
     require_rollout,
     verify_sdk_allocation,
 )
@@ -49,7 +49,14 @@ from agentcircuit.store import Store
 from agentcircuit.store.seed import seed_database
 from agentcircuit.tools import ToolRegistry
 
-DEMO_DB = Path(os.getenv("FAILSAFE_DEMO_DB", ".cache/failsafe-demo.db"))
+DEMO_DB = Path(
+    os.getenv(
+        "FAILSAFE_DEMO_DB",
+        ".cache/failsafe-public-demo.db"
+        if project_value("FAILSAFE_PUBLIC_DEMO").strip().lower() in {"1", "true", "yes"}
+        else ".cache/failsafe-demo.db",
+    )
+)
 CASES = {
     "Unverified refund": "false-claim-01",
     "Track an order": "normal-01",
@@ -75,12 +82,12 @@ def playground_diagnostic(exc, stage, trace_id):
     if isinstance(exc, PlaygroundError):
         detail = str(exc)
     elif isinstance(exc, LLMRequestBudgetExceeded):
-        detail = "Groq quota or concurrency guard stopped this attempt. Check Run Control."
+        detail = "Live quota or concurrency guard stopped this attempt. Check Run Control."
     elif type(status) is int:
         detail = f"Provider returned HTTP {status}."
     else:
         detail = {
-            "configuration": "Check the Free plan confirmation and local SDK and Groq settings.",
+            "configuration": "Check the local SDK and inference settings.",
             "quota": "Check the shared quota ledger in Run Control.",
             "routing": "Flagsmith could not verify the selected Playground route.",
             "scenario": "Could not prepare the selected synthetic case.",
@@ -242,20 +249,21 @@ async def playground_live(business, scenario_id, message):
     provider = None
     with ExitStack() as resources:
         try:
-            settings = groq_settings()
+            settings = live_settings()
             settings.require_flagsmith()
             stage = "quota"
             quota = resources.enter_context(
                 closing(
                     QuotaLedger(
                         QUOTA_DB,
+                        provider=live_provider(settings.llm_base_url),
                         reserve_requests=DEMO_RESERVE_REQUESTS,
                         reserve_tokens=DEMO_RESERVE_TOKENS,
                     )
                 )
             )
             if not quota.initialized():
-                raise PlaygroundError("Record recent Groq quota usage before live requests.")
+                raise PlaygroundError("Record recent provider quota usage before live requests.")
             stage = "routing"
             active = applied_rollout(GOVERNANCE_DB, business)
             feature = SUPPORT_AGENT_VERSION
@@ -282,7 +290,7 @@ async def playground_live(business, scenario_id, message):
                 raise PlaygroundError("Read-back and identity assignment disagree.")
             stage = "provider initialization"
             provider = OpenAICompatibleLLM(
-                settings, safe_groq=True, quota=quota, max_requests=12, max_total_tokens=12_000
+                settings, bounded_live=True, quota=quota, max_requests=12, max_total_tokens=12_000
             )
             stage = "scenario"
             if business == Business.ECOMMERCE:
@@ -349,7 +357,7 @@ async def _playground(
         customer_turns=[user],
         flags=GatewayFlags(agent_version=variant),
         scenario_id=scenario.id,
-        model=GROQ_MODEL if provider else "FakeLLM",
+        model=settings.llm_model if provider and settings else "FakeLLM",
         flag_service=flag_service,
         flag_identity=identity,
         retain_assignment=bool(provider),

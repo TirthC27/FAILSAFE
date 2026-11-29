@@ -24,6 +24,7 @@ from agentcircuit.flags import ALL_FLAGS, CustomerIdentity, FlagsmithService
 from agentcircuit.governance import ChangeRequestService, Ledger
 from agentcircuit.governance.change_requests import ChangeStatus
 from agentcircuit.governance.executor import Executor
+from agentcircuit.llm import GROQ_BASE_URL, live_provider
 from agentcircuit.sim.benchmark import benchmark_database, benchmark_scenarios
 from agentcircuit.sim.canary import (
     BATCH_RESERVE_REQUESTS,
@@ -35,11 +36,11 @@ from agentcircuit.sim.canary import (
     WEIGHTS,
     Business,
     applied_rollout,
-    groq_settings,
+    live_settings,
     require_rollout,
     verify_sdk_allocation,
 )
-from agentcircuit.sim.quota import QuotaLedger, feasible_conversations
+from agentcircuit.sim.quota import QuotaLedger, feasible_conversations, planning_tokens
 from agentcircuit.sim.runner import execute
 from agentcircuit.store import Store
 from dashboard import data
@@ -79,7 +80,7 @@ def open_source(label, paths, default=None, *, key=None):
 def record_source(default=None, *, key=None):
     business = selected_business()
     paths = {
-        "Live Groq canary": business.database,
+        "Live canary": business.database,
         "Offline business replay": business.offline_database,
         "Benchmark and Playground comparisons": benchmark_database(business),
     }
@@ -99,46 +100,6 @@ def record_source(default=None, *, key=None):
         default,
         key=key,
     )
-
-
-def overview():
-    heading("FAILSAFE", "When AI fails, your business doesn't have to.")
-    st.write(
-        "Stage agent changes with Flagsmith, intercept unsafe actions, "
-        "and require a person to approve the exact mitigation."
-    )
-    business = selected_business()
-    st.caption(f"Selected business · {business.label}")
-    provider_status()
-    if business == Business.FINANCIAL:
-        canary_progress(business)
-        return
-    live = [r for r in data.metadata(EVIDENCE) if r["provider"] == "groq"]
-    local = data.rows(data.DEMO_DB, "SELECT COUNT(*) AS n FROM traces")
-    pending = data.rows(
-        data.DEMO_DB, "SELECT COUNT(*) AS n FROM change_requests WHERE status='pending'"
-    )
-    a, b, c = st.columns(3)
-    a.metric("Recorded Groq runs", len(live))
-    b.metric("Local fixture traces", local[0]["n"] if local else 0)
-    c.metric("Pending fixture decisions", pending[0]["n"] if pending else 0)
-    st.subheader("Evidence status")
-    if live:
-        table(
-            [{k: row[k] for k in ("run_id", "mode", "status", "planned", "done")} for row in live]
-        )
-    else:
-        st.info("No live evidence database is present. The local fixture workflow is available.")
-    st.warning(
-        "Final experiment 1640, live paired benchmark, and post-mitigation comparison are pending."
-    )
-    with st.container(border=True):
-        st.subheader("Walk through a guarded refund")
-        st.write(
-            "Run a synthetic case, inspect its trace, then review the isolated operator decisions."
-        )
-        st.page_link(st.Page(playground, title="Playground"), label="Open Playground")
-        st.page_link(st.Page(approvals, title="Approvals"), label="Open Approvals")
 
 
 def timeline(rows):
@@ -168,8 +129,32 @@ def timeline(rows):
 
 def trace_message(content):
     if content == "tool_use_failed":
-        return "Groq rejected generated tool arguments. The rejected call did not execute."
+        return "The provider rejected generated tool arguments. The rejected call did not execute."
     return content
+
+
+def execute_playground(business, path, live, options, run_id, resume):
+    return asyncio.run(
+        execute(
+            Namespace(
+                mode="benchmark",
+                purpose="playground",
+                business=business,
+                live=live,
+                database=path,
+                quota_ledger=QUOTA_DB,
+                experiment_id=None,
+                n=None,
+                scenario_ids=options["scenario_ids"],
+                variant=options["variant"],
+                message=options["message"],
+                run_id=run_id,
+                resume=resume,
+                seed=2026,
+                stop_after=None,
+            )
+        )
+    )
 
 
 def playground():
@@ -177,11 +162,11 @@ def playground():
     heading("Playground", f"{business.label} · SIMULATED cases")
     mode = st.radio(
         "Execution provider",
-        ["Live Groq", "Offline FakeLLM replay"],
+        [live_label(), "Offline FakeLLM replay"],
         horizontal=True,
         index=int(st.query_params.get("play_provider") == "fake"),
     )
-    live = mode == "Live Groq"
+    live = mode == live_label()
     arm = st.radio(
         "Agent execution", ["V1 only", "V2 only", "Compare both"], index=1, horizontal=True
     )
@@ -191,7 +176,7 @@ def playground():
     if live:
         comparison_estimate(2 if variant is None else 1)
     else:
-        st.caption("FakeLLM replays the selected case without calling Groq.")
+        st.caption("FakeLLM replays the selected case without calling the live provider.")
     st.caption("Agent selection here is explicit. Playground does not enroll in the canary.")
     cases = data.playground_cases(business)
     state_key = f"playground_trace_{business.value}_{live}"
@@ -222,7 +207,7 @@ def playground():
     selected = runs.get(resume_id)
     if saved and saved != linked:
         st.query_params["play_run"] = saved
-        st.query_params["play_provider"] = "groq" if live else "fake"
+        st.query_params["play_provider"] = selected_provider() if live else "fake"
     resume = (
         paired
         and selected is not None
@@ -242,30 +227,10 @@ def playground():
                     else {"scenario_ids": [cases[case]], "variant": variant, "message": message}
                 )
                 run_id = resume_id if resume else f"play_{uuid4().hex[:12]}"
-                report = asyncio.run(
-                    execute(
-                        Namespace(
-                            mode="benchmark",
-                            purpose="playground",
-                            business=business,
-                            live=live,
-                            database=path,
-                            quota_ledger=QUOTA_DB,
-                            experiment_id=None,
-                            n=None,
-                            scenario_ids=options["scenario_ids"],
-                            variant=options["variant"],
-                            message=options["message"],
-                            run_id=run_id,
-                            resume=resume,
-                            seed=2026,
-                            stop_after=None,
-                        )
-                    )
-                )
+                report = execute_playground(business, path, live, options, run_id, resume)
                 st.session_state[state_key] = run_id
                 st.query_params["play_run"] = run_id
-                st.query_params["play_provider"] = "groq" if live else "fake"
+                st.query_params["play_provider"] = selected_provider() if live else "fake"
                 if report["pause"]:
                     st.session_state[f"play_notice_{run_id}"] = report["pause"]
                 else:
@@ -336,9 +301,10 @@ def traces():
     business = selected_business()
     linked_source = {
         "live": "Live Groq rehearsal / experiment",
-        "canary": "Live Groq canary",
+        "canary": "Live canary",
         "comparison": "Benchmark and Playground comparisons",
         "offline": "Offline business replay",
+        "offline-evidence": "Offline execution evidence",
         "fixture": "Local demo fixture",
     }.get(source)
     path = record_source(linked_source, key=f"trace_source_{business}_{source}")
@@ -373,7 +339,7 @@ def choose_run(path, modes, *, live_only=False, completed_only=False):
         r
         for r in data.metadata(path)
         if r["mode"] in modes
-        and (not live_only or r["provider"] == "groq")
+        and (not live_only or r["provider"] in {"groq", "100milionseek"})
         and (not completed_only or r["status"] == "completed")
     ]
     if not records:
@@ -523,15 +489,17 @@ def supervisor():
     run = choose_run(
         path, {"canary", "rehearsal", "experiment"}, live_only=True, completed_only=True
     )
-    method = st.radio("Analysis method", ["Deterministic", "Groq-assisted"], horizontal=True)
-    assisted = method == "Groq-assisted"
+    method = st.radio(
+        "Analysis method", ["Deterministic", "Live provider-assisted"], horizontal=True
+    )
+    assisted = method == "Live provider-assisted"
     ready = provider_status(flagsmith=False) if assisted else True
     if assisted:
-        st.caption("Uses the shared Groq allowance. The result must pass evidence checks.")
+        st.caption("Uses the selected provider allowance. The result must pass evidence checks.")
     if not run:
         st.caption("Complete a live canary or select a completed rehearsal to run analysis.")
     submitted = st.button(
-        "Run Groq-assisted analysis" if assisted else "Run deterministic analysis",
+        "Run Live provider-assisted analysis" if assisted else "Run deterministic analysis",
         disabled=not run or not ready,
     )
     if submitted:
@@ -552,7 +520,7 @@ def supervisor():
                     "--run-id",
                     run["run_id"],
                 ]
-                + (["--live-groq"] if assisted else []),
+                + (["--live"] if assisted else []),
                 env=environment,
                 capture_output=True,
                 text=True,
@@ -563,7 +531,7 @@ def supervisor():
         except Exception:
             st.error(
                 "Analysis could not finish. Check the selected completed run and, for assisted "
-                "analysis, the confirmed Groq configuration and quota."
+                "analysis, the live provider configuration and quota."
             )
         else:
             st.success(f"Saved analysis {report['analysis_id']}")
@@ -666,23 +634,32 @@ def approvals():
         store.close()
 
 
+def ledger_sources(business):
+    paths = {
+        "rollout": ("Live canary rollout governance", GOVERNANCE_DB),
+        "canary": ("Selected business safety ledger", business.database),
+        "offline": ("Offline business replay", business.offline_database),
+    }
+    if business == Business.ECOMMERCE:
+        paths = {
+            "fixture": ("Local demo fixture", data.DEMO_DB),
+            **paths,
+            "offline-evidence": ("Offline execution evidence", OFFLINE),
+            "governance-fixture": ("Isolated live governance fixture", LIVE_LEDGER),
+            "sprint4": ("Sprint 4 timing fixture", Path(".cache/sprint4-live.db")),
+        }
+    return paths
+
+
 def ledger():
     heading(
         "Ledger", "Verify the hash chain, then inspect the recorded approval and read-back events."
     )
     business = selected_business()
-    paths = {
-        "Live canary rollout governance": GOVERNANCE_DB,
-        "Selected business safety ledger": business.database,
-    }
-    if business == Business.ECOMMERCE:
-        paths = {
-            "Local demo fixture": data.DEMO_DB,
-            **paths,
-            "Isolated live governance fixture": LIVE_LEDGER,
-            "Sprint 4 timing fixture": Path(".cache/sprint4-live.db"),
-        }
-    path = open_source("Ledger source", paths)
+    source = st.query_params.get("ledger_source")
+    paths = ledger_sources(business)
+    default, _ = paths.get(source, (None, None))
+    path = open_source("Ledger source", dict(paths.values()), default, key=f"ledger_{source}")
     if not path.is_file():
         st.caption("The ledger is empty. Record an approved execution to enable verification.")
     if st.button("Verify ledger", disabled=not path.is_file()):
@@ -701,17 +678,46 @@ def ledger():
     table(data.rows(path, sql + " ORDER BY sequence DESC LIMIT 100", params))
 
 
+def selected_provider():
+    return live_provider(project_value("LLM_BASE_URL", GROQ_BASE_URL))
+
+
+def live_label():
+    return "Live 100milionseek" if selected_provider() == "100milionseek" else "Live Groq"
+
+
 def provider_status(*, flagsmith=True):
     try:
-        settings = groq_settings()
-        if flagsmith:
-            settings.require_flagsmith()
+        model, effort = provider_configuration(flagsmith=flagsmith)
     except (ValueError, RuntimeError) as exc:
-        st.warning(f"Live Groq · configuration required. {exc}")
+        st.warning(f"{live_label()} ? configuration required. {exc}")
         return False
-    st.success("Live Groq · openai/gpt-oss-20b · low reasoning · concurrency 1")
+    st.success(f"{live_label()} ? {model}{effort} ? concurrency 1")
     st.caption("Local configuration verified. Connectivity is checked when a run is started.")
     return True
+
+
+def provider_configuration(*, flagsmith=False):
+    settings = live_settings()
+    if flagsmith:
+        settings.require_flagsmith()
+    effort = " ? low reasoning" if live_provider(settings.llm_base_url) == "groq" else ""
+    return settings.llm_model, effort
+
+
+def canary_quota_status():
+    provider = selected_provider()
+    if not QuotaLedger.provider_path(QUOTA_DB, provider).is_file():
+        return None
+    with closing(
+        QuotaLedger(
+            QUOTA_DB,
+            provider=provider,
+            reserve_requests=BATCH_RESERVE_REQUESTS,
+            reserve_tokens=BATCH_RESERVE_TOKENS,
+        )
+    ) as quota:
+        return quota.available(), quota.provider_windows()
 
 
 @st.fragment(run_every="10s")
@@ -721,42 +727,37 @@ def canary_progress(business, selected_run=None):
         st.caption(f"Verified target · V1 {100 - active[1]}% / V2 {active[1]}% · {active[0]}")
     else:
         st.caption("No approved allocation has been applied for this business.")
-    if QUOTA_DB.is_file():
-        with closing(
-            QuotaLedger(
-                QUOTA_DB,
-                reserve_requests=BATCH_RESERVE_REQUESTS,
-                reserve_tokens=BATCH_RESERVE_TOKENS,
-            )
-        ) as quota:
-            tracked = quota.available()
-            provider = quota.provider_windows()
+    evidence = canary_quota_status()
+    if evidence:
+        tracked, provider = evidence
         remaining = tracked["requests_remaining_local"], tracked["tokens_remaining_local"]
         st.caption(
             f"Estimated batch allowance · {remaining[0]:,} requests · {remaining[1]:,} tokens · "
-            f"planning estimate {feasible_conversations(*remaining)} more conversations"
+            f"planning estimate {feasible_conversations(*remaining, provider=selected_provider())} "
+            "more conversations"
         )
         st.caption(
             f"Local rolling 24 hours · {tracked['tracked_requests_24h']:,} requests · "
             f"{tracked['tracked_tokens_24h']:,} tokens tracked."
         )
         if provider:
-            st.caption(f"Last Groq headers · {provider['observed_at']}")
+            st.caption(f"Last provider headers · {provider['observed_at']}")
             for label, key in (
                 ("daily requests", "daily_requests"),
+                ("daily tokens", "daily_tokens"),
                 ("minute tokens", "minute_tokens"),
             ):
                 window = provider.get(key)
                 limit = provider.get(f"{key}_limit")
                 if limit is not None:
                     current = f"{window['remaining']:,} remaining" if window else "snapshot expired"
-                    st.caption(f"Groq {label} · {limit:,} limit · {current}.")
+                    st.caption(f"Provider {label} · {limit:,} limit · {current}.")
         else:
             st.caption(
-                "No recorded Groq header snapshot. Daily token headroom is a local estimate."
+                "No recorded provider header snapshot. Daily token headroom is a local estimate."
             )
     else:
-        st.caption("No tracked Groq quota observation is present.")
+        st.caption("No tracked provider quota observation is present.")
     if selected_run:
         log_path = Path(".cache") / f"{selected_run}.canary.log"
         if log_path.is_file():
@@ -851,9 +852,9 @@ def run_control():
     business = selected_business()
     heading("Run Control", f"{business.label} · SIMULATED customers")
     provider = st.radio(
-        "Simulation provider", ["Live Groq", "Offline FakeLLM replay"], horizontal=True
+        "Simulation provider", [live_label(), "Offline FakeLLM replay"], horizontal=True
     )
-    if provider == "Live Groq":
+    if provider == live_label():
         ready = provider_status()
         size = st.number_input("Customers", 1, 240, DEFAULT_COUNT)
         target_key = f"desired_rollout_{business.value}"
@@ -943,23 +944,22 @@ def run_control():
 
 
 def comparison_estimate(arms):
+    tokens_per_arm = planning_tokens(selected_provider())
     st.caption(
-        f"Planning estimate ? {arms} agent runs ? about {arms * 2034:,} tokens "
+        f"Planning estimate ? {arms} agent runs ? about {arms * tokens_per_arm:,} tokens "
         f"and {arms * 4:,} requests. Actual usage varies."
     )
-    if QUOTA_DB.is_file():
-        with closing(
-            QuotaLedger(
-                QUOTA_DB,
-                reserve_requests=BATCH_RESERVE_REQUESTS,
-                reserve_tokens=BATCH_RESERVE_TOKENS,
-            )
-        ) as quota:
-            available = quota.available()
+    available = comparison_headroom()
+    if available:
         st.caption(
             f"Tracked batch headroom ? {available['tokens_remaining_local']:,} tokens ? "
             f"{available['requests_remaining_local']:,} requests."
         )
+
+
+def comparison_headroom():
+    evidence = canary_quota_status()
+    return evidence[0] if evidence else None
 
 
 def comparison_runs(path, live, purpose):
@@ -967,7 +967,7 @@ def comparison_runs(path, live, purpose):
         row["run_id"]: row
         for row in data.metadata(path)
         if row["mode"] == "benchmark"
-        and row["provider"] == ("groq" if live else "fake")
+        and row["provider"] == (selected_provider() if live else "fake")
         and (data.decoded(row["metadata_json"]) or {}).get("purpose", "benchmark") == purpose
     }
 
@@ -1081,11 +1081,11 @@ def benchmark():
     heading("Benchmark", f"{business.label} · paired simulated cases outside the canary")
     provider = st.radio(
         "Execution provider",
-        ["Live Groq", "Offline FakeLLM"],
+        [live_label(), "Offline FakeLLM"],
         horizontal=True,
         index=int(st.query_params.get("bench_provider") == "fake"),
     )
-    live = provider == "Live Groq"
+    live = provider == live_label()
     ready = provider_status(flagsmith=False) if live else True
     count = st.selectbox("Scenario count", [1, 5, 10, 20])
     catalog = {item.id: item.title for item in benchmark_scenarios(business)}
@@ -1111,12 +1111,12 @@ def benchmark():
     pending = bool(saved and runs[saved]["status"] == "running")
     if saved and saved != linked:
         st.query_params["bench_run"] = saved
-        st.query_params["bench_provider"] = "groq" if live else "fake"
+        st.query_params["bench_provider"] = selected_provider() if live else "fake"
     options = (data.decoded(runs[saved]["metadata_json"]) or {}) if saved else {}
     if live:
         arms = max(0, runs[saved]["planned"] - runs[saved]["done"]) if saved else len(cases) * 2
         comparison_estimate(arms)
-    confirmed = st.checkbox("Confirm this live Groq benchmark") if live else True
+    confirmed = st.checkbox("Confirm this live benchmark") if live else True
     focus = saved or st.session_state.get(f"benchmark_job_{business}_{live}")
     active = data.worker_active(runs.get(focus))
     if not confirmed:
@@ -1145,7 +1145,7 @@ def benchmark():
         else:
             st.session_state[f"benchmark_job_{business}_{live}"] = run_id
             st.query_params["bench_run"] = run_id
-            st.query_params["bench_provider"] = "groq" if live else "fake"
+            st.query_params["bench_provider"] = selected_provider() if live else "fake"
     focus = saved or st.session_state.get(f"benchmark_job_{business}_{live}")
     benchmark_job(path, focus, live, business)
     if business == Business.ECOMMERCE:
@@ -1278,7 +1278,7 @@ def runaway():
         path = open_source(
             "Financial evidence",
             {
-                "Live Groq canary": business.database,
+                "Live canary": business.database,
                 "Offline FakeLLM replay": business.offline_database,
             },
         )
