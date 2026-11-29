@@ -48,6 +48,7 @@ def check(url: str, database: Path, screenshots: Path | None, channel: str | Non
         expect(page.get_by_text("Evidence status", exact=True)).to_be_visible()
         capture("overview")
         go("Playground")
+        page.get_by_text("Offline FakeLLM replay", exact=True).click()
         page.get_by_role("button", name="Run conversation").click()
         expect(page.get_by_text("BLOCK · REFUND_NOT_VERIFIED", exact=True)).to_be_visible()
         expect(page.get_by_role("heading", name="Execution snapshot")).to_be_visible()
@@ -95,6 +96,7 @@ def check(url: str, database: Path, screenshots: Path | None, channel: str | Non
         for name in ("Flags", "Run Control", "Benchmark", "Impact", "Runaway protection"):
             go(name)
             if name == "Run Control":
+                page.get_by_text("Offline FakeLLM replay", exact=True).click()
                 page.get_by_role("button", name="Run offline simulation").click()
                 expect(page.get_by_text("delivery_confirmed", exact=False).first).to_be_visible()
         browser.close()

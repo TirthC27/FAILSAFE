@@ -3,7 +3,7 @@
 Use the local offline dashboard so the walkthrough does not depend on credentials or network availability. Start it from a clean shell after running `python -m scripts.demo_seed`:
 
 ```bash
-python -m streamlit run dashboard/app.py --server.address 127.0.0.1
+python -m dashboard.serve --port 8501
 ```
 
 Reset the demo database before recording with `bash scripts/demo_reset.sh` or `./scripts/demo_reset.ps1` in PowerShell. The local recording needs no Flagsmith configuration changes. If showing the Flagsmith console, use the Development environment with experiment 1640 still in draft, and show the isolated rehearsal results from 1655. Verify the kill switch is disabled and capability suspension is empty before showing the normal operational baseline. Use the local fixture for the approval and read-back clicks. [Flag state reference](flags.md)

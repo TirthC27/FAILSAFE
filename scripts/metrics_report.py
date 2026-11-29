@@ -98,6 +98,8 @@ def _runs(lines, store, run_id):
         (run_id, run_id),
     )
     for run in runs:
+        if json.loads(run["metadata_json"]).get("purpose") == "playground":
+            continue
         rows = store.all("SELECT * FROM run_results WHERE run_id=? ORDER BY id", (run["run_id"],))
         lines.extend(
             [
@@ -110,6 +112,29 @@ def _runs(lines, store, run_id):
                 f"completed {run['completed_at']}.",
             ]
         )
+        if run["mode"] == "canary":
+            metadata = json.loads(run["metadata_json"])
+            lines.extend(
+                [
+                    f"Business: `{metadata['business']}`.",
+                    f"Target V2 allocation: {metadata['v2_target']}%. "
+                    f"Verified approval: `{metadata.get('verified_rollout') or 'offline replay'}`.",
+                    "Assignments and metrics are stored locally, outside Flagsmith experiments.",
+                    "",
+                ]
+            )
+            if run["provider"] == "groq":
+                counts = store.all(
+                    "SELECT json_extract(assignment_json,'$.name') AS variant,COUNT(*) AS n "
+                    "FROM canary_assignments WHERE run_id=? GROUP BY variant ORDER BY variant",
+                    (run["run_id"],),
+                )
+                observed = ", ".join(f"{row['variant']}={row['n']}" for row in counts)
+                lines.append(
+                    f"Flagsmith assignments: {observed}."
+                    if counts
+                    else "No Flagsmith assignments recorded."
+                )
         if run["experiment_id"]:
             sent = store.one(
                 "SELECT COUNT(*) AS n FROM sprint2_cases WHERE run_id=? AND delivery='sent'",
@@ -222,6 +247,7 @@ def generate(database: Path, output: Path, run_id: str | None = None, *, extra=(
                 store.one(
                     "SELECT 1 AS ok FROM sprint2_runs s JOIN runs r ON s.run_id=r.id"
                     " WHERE s.mode=? AND s.provider='groq' AND r.status='completed'"
+                    " AND (s.mode!='benchmark' OR s.planned=300)"
                     " AND (? IS NULL OR s.run_id=?) LIMIT 1",
                     (mode, run_id, run_id),
                 )

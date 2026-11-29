@@ -7,23 +7,26 @@ import getpass
 import hmac
 import json
 import os
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import requests
 
+from agentcircuit.config import Settings, project_value
 from agentcircuit.flagsmith_admin import FlagsmithAdmin
 from agentcircuit.governance import ChangeRequestService
 from agentcircuit.governance.executor import Executor
 from agentcircuit.store import Store
-from failsafe.config import Settings
 
 FLAG = "failsafe_sprint3_governance"
 HOST = "https://api.flagsmith.com"
 
 
 def adapter():
-    settings = Settings.from_env()
+    settings = replace(
+        Settings.from_env(read_only=True),
+        flagsmith_admin_token=project_value("FLAGSMITH_ADMIN_TOKEN"),
+    )
     try:
         result = requests.get(
             HOST + "/api/v1/projects/56913/environments/",
@@ -42,7 +45,7 @@ def adapter():
         raise RuntimeError("Development environment scope did not match")
     return FlagsmithAdmin(
         settings,
-        executable=os.getenv("FLAGSMITH_CLI_EXECUTABLE", "flagsmith"),
+        executable=project_value("FLAGSMITH_CLI_EXECUTABLE", "flagsmith"),
         project_id="56913",
         environment_name="Development",
         environment_key=selected[0]["api_key"],

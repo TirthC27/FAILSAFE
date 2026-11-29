@@ -46,10 +46,12 @@ python -m venv .venv
 source .venv/bin/activate  # PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
 python -m scripts.demo_seed
-python -m streamlit run dashboard/app.py --server.address 127.0.0.1
+python -m dashboard.serve --port 8501
 ```
 
 The offline dashboard runs on localhost and writes to isolated SQLite demo and run databases. It needs no `.env` file or service credentials. `demo_seed` creates labeled fixture records and can be rerun. If `.cache/sprint2.db` is supplied, the dashboard displays it as prior simulation evidence. The final experiment has no results yet.
+
+Select **Offline FakeLLM replay** in Playground or Run Control for the credential-free workflow. Both pages default to live Groq execution. The [live canary runbook](docs/live-canary.md) covers Development flags, signed approvals, quota, and checkpoint resume for e-commerce and financial services.
 
 For an optional Development flag refresh, export `FLAGSMITH_ENVIRONMENT_KEY` in the shell that starts Streamlit. Export `FLAGSMITH_EXPERIMENT_URL` to show a direct link to the verified Flagsmith results page. The launcher does not load these dashboard options from `.env` automatically.
 
