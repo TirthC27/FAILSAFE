@@ -12,7 +12,9 @@ from dotenv import dotenv_values
 
 
 def project_env_file() -> Path:
-    root = Path(__file__).resolve().parents[2]
+    # An installed wheel lives in site-packages, while the optional operator
+    # dotenv file belongs to the application's working directory.
+    root = Path.cwd()
     return next(
         (root / name for name in (".env", ".ENV") if (root / name).is_file()), root / ".env"
     )

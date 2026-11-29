@@ -70,16 +70,16 @@ from failsafe.config import Settings
 
 FINAL_ID = 1640
 REHEARSAL_FLAG = "failsafe_sprint2_rehearsal"
-ROOT = Path(__file__).resolve().parents[3]
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _manifest(*, before_coupon_fix: bool = False, canary: bool = False) -> str:
     files = [
-        ROOT / "scenarios.yaml",
-        *sorted((ROOT / "src/agentcircuit/agents/prompts").glob("*.md")),
+        PACKAGE_ROOT / "scenarios/scenarios.yaml",
+        *sorted((PACKAGE_ROOT / "agents/prompts").glob("*.md")),
     ]
     files.extend(
-        ROOT / "src/agentcircuit" / name
+        PACKAGE_ROOT / name
         for name in (
             "agents/runtime.py",
             "events.py",
@@ -92,7 +92,7 @@ def _manifest(*, before_coupon_fix: bool = False, canary: bool = False) -> str:
     )
     if canary:
         files.extend(
-            ROOT / "src/agentcircuit" / name
+            PACKAGE_ROOT / name
             for name in ("financial.py", "sim/canary.py", "sim/runner.py")
         )
     digest = hashlib.sha256()
@@ -194,7 +194,7 @@ def _open_run(
         manifest = hashlib.sha256(
             (
                 manifest
-                + (ROOT / "src/agentcircuit/financial.py").read_text(encoding="utf-8")
+                + (PACKAGE_ROOT / "financial.py").read_text(encoding="utf-8")
                 + Path(__file__).read_text(encoding="utf-8")
                 + Path(__file__).with_name("benchmark.py").read_text(encoding="utf-8")
             ).encode()

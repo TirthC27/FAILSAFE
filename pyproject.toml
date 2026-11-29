@@ -34,6 +34,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+agentcircuit = ["scenarios/*.yaml", "agents/prompts/*.md", "store/*.sql"]
+
 [tool.pytest.ini_options]
 addopts = "-q"
 testpaths = ["tests"]

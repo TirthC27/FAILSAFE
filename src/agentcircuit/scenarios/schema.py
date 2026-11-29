@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -180,9 +181,9 @@ def validate_scenarios(raw_scenarios: Any) -> list[Scenario]:
 
 
 def load_scenarios(path: str | Path | None = None) -> list[Scenario]:
-    """Load and validate the repository's scenario file."""
+    """Load and validate the bundled scenarios, or an explicit override."""
 
-    source = Path(path) if path else Path(__file__).resolve().parents[3] / "scenarios.yaml"
+    source = Path(path) if path else files("agentcircuit.scenarios").joinpath("scenarios.yaml")
     try:
         document = yaml.safe_load(source.read_text(encoding="utf-8"))
     except OSError as exc:
@@ -198,7 +199,7 @@ def load_scenarios(path: str | Path | None = None) -> list[Scenario]:
 
 def load_sprint1_scenarios() -> list[Scenario]:
     """Read the three acceptance cases without changing the later scenario set."""
-    source = Path(__file__).resolve().parents[3] / "scenarios.yaml"
+    source = files("agentcircuit.scenarios").joinpath("scenarios.yaml")
     document = _mapping(yaml.safe_load(source.read_text(encoding="utf-8")), "document")
     cases = document.get("sprint1_scenarios")
     if not isinstance(cases, list) or len(cases) != 3:
